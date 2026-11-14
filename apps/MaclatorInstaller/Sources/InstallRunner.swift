@@ -237,13 +237,15 @@ final class InstallRunner {
 
     /// 用 render-icon.sh 现画一张带状态角标的 .icns，返回临时文件路径；失败返回 nil。
     ///
-    /// 为什么要走 icon-badger 而不是直接抄原包的 .icns：Electron 一类应用经常在
-    /// Info.plist 里声明 CFBundleIconFile 却不真的带那个文件（实测 DeepSeek Harness 就是），
-    /// 抄文件必然抄空。icon-badger 走 NSWorkspace 取系统渲染的图标，没 .icns 也能拿到真图标。
+    /// 图标源的选择有一坑：**不能直接传 .app 给 icon-badger**。icon-badger 对 .app 走的是
+    /// NSWorkspace.iconForFile:，而那接口会把系统对“本机跑不起来的应用”的修饰一并渲染进去
+    /// （arm64-only 包在 Intel Mac 上就会得到一层半透明白蒙层），于是角标图标天生带着
+    /// “不可执行”的外观。改成直接读包里的 .icns，拿到的就是未经修饰的品牌图。
     private func renderBadgeIcon(storeURL: URL, state: String) -> URL? {
         let renderer = scriptsDir.appendingPathComponent("render-icon.sh")
         guard FileManager.default.isExecutableFile(atPath: renderer.path) else { return nil }
 
+        let source = iconSource(in: storeURL)
         // render-icon.sh 不接受已存在的目标，所以先建空目录再让它写进去。
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("maclator-badge-\(ProcessInfo.processInfo.processIdentifier)-\(state)", isDirectory: true)
@@ -254,7 +256,7 @@ final class InstallRunner {
         let out = tmp.appendingPathComponent("icon.icns")
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = [renderer.path, out.path, state, storeURL.path]
+        process.arguments = [renderer.path, out.path, state, source.path]
         process.standardOutput = Pipe()
         process.standardError = Pipe()
         guard (try? process.run()) != nil else { return nil }
@@ -262,6 +264,27 @@ final class InstallRunner {
         guard process.terminationStatus == 0,
               FileManager.default.fileExists(atPath: out.path) else { return nil }
         return out
+    }
+
+    /// 包内图标的**未被系统修饰**的来源：优先真实存在的 .icns，找不到才退回 .app。
+    private func iconSource(in bundle: URL) -> URL {
+        let resources = bundle.appendingPathComponent("Contents/Resources", isDirectory: true)
+        var candidates: [String] = []
+
+        // Info.plist 里声明的那个名字优先（它通常就是真实文件名）。
+        if let plist = NSDictionary(contentsOf: bundle.appendingPathComponent("Contents/Info.plist")),
+           let declared = plist["CFBundleIconFile"] as? String, !declared.isEmpty
+        {
+            candidates.append(declared)
+            if !declared.hasSuffix(".icns") { candidates.append(declared + ".icns") }
+        }
+        candidates += ["AppIcon.icns", "app.icns", "icon.icns"]
+
+        for name in candidates {
+            let url = resources.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        return bundle  // 实在没有图标文件才交给 NSWorkspace（可能会带修饰，总比空白好）
     }
 
     struct ResolvedRuntime { var sysroot = ""; var dyld = "" }

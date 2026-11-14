@@ -134,6 +134,21 @@ bundle_stem() {  # "Foo.app" -> "Foo"
   printf '%s' "${base%.*}"
 }
 
+# 包内图标的**未被系统修饰**的来源：优先真实存在的 .icns，找不到才退回 .app 本身。
+#
+# 为什么不能直接用 .app：icon-badger 对 .app 走 NSWorkspace.iconForFile:，那个接口会
+# 把系统对“本机跑不起来的应用”的修饰（arm64-only 包在 Intel 上的半透明白蒙层）一并
+# 渲染进去，于是角标图标天生带着“不可执行”的外观。直接读 .icns 文件则不会。
+bundle_icon_source() {  # $1 = bundle root; prints the icon source path
+  local root=$1 res="$1/Contents/Resources" declared name
+  declared=$(plist_string_value "$root" CFBundleIconFile)
+  for name in "$declared" "$declared.icns" AppIcon.icns app.icns icon.icns; do
+    [ -n "$name" ] || continue
+    [ -f "$res/$name" ] && { printf '%s' "$res/$name"; return 0; }
+  done
+  printf '%s' "$root"
+}
+
 resolve_main_executable() {  # $1 = bundle root; prints the path, or returns 1 with rows on stderr
   local root=$1
   local exes='' line count single    # exes 是换行分隔的列表（sh 3.2 也有，见文件头注释）
@@ -874,18 +889,22 @@ cmd_badge_refresh() {
   fi
 
   icns="$wrapper/Contents/Resources/icon.icns"
+  local src
+  # 图标源优先取包内 .icns：直接传 .app 会让 NSWorkspace 把“本机跑不起来”的半透明蒙层
+  # 一起渲染进去，角标图标就天生带着“不可执行”的外观（实测 DeepSeek Harness）。
+  src=$(bundle_icon_source "$target")
   # 先在临时目录里渲染，成功了再原子换上去；render-icon.sh 不接受已存在的目标。
   local stage
   stage=$(mktemp -d "${TMPDIR:-/tmp}/maclator-icon.XXXXXX") || {
     printf 'changed=no\nstate=%s\ndetail=cannot create a temp directory\n' "$current"; return 0; }
-  if ! "$(dirname "$0")/render-icon.sh" "$stage/icon.icns" "$current" "$target" >/dev/null 2>&1; then
+  if ! "$(dirname "$0")/render-icon.sh" "$stage/icon.icns" "$current" "$src" >/dev/null 2>&1; then
     rm -rf "$stage"
-    printf 'changed=no\nstate=%s\ndetail=could not render the new icon\n' "$current"
+    printf 'changed=no\nstate=%s\ndetail=could not render the new icon\nicon_source=%s\n' "$current" "$src"
     return 0
   fi
   if ! mv -f "$stage/icon.icns" "$icns"; then
     rm -rf "$stage"
-    printf 'changed=no\nstate=%s\ndetail=could not replace the icon\n' "$current"
+    printf 'changed=no\nstate=%s\ndetail=could not replace the icon\nicon_source=%s\n' "$current" "$src"
     return 0
   fi
   rm -rf "$stage"
@@ -899,7 +918,7 @@ cmd_badge_refresh() {
     fi
   fi
 
-  printf 'changed=yes\nstate=%s\nprevious=%s\n' "$current" "${recorded:-none}"
+  printf 'changed=yes\nstate=%s\nprevious=%s\nicon_source=%s\n' "$current" "${recorded:-none}" "$src"
 }
 
 # --- 复制 / 移动 ------------------------------------------------------------

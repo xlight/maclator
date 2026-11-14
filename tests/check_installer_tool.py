@@ -75,6 +75,22 @@ def fields(result):
     return out
 
 
+def run_script(argv, env=None, timeout=180):
+    """跑同目录下的其它脚本（render-icon.sh 这种）。argv 的第一项是脚本名。"""
+    script = tool.parent / argv[0]
+    base = {
+        "HOME": os.environ["TEST_HOME"],
+        "MACLATOR_INSTALLER_HOME": os.environ["TEST_INSTALLER_HOME"],
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+    }
+    run_env = dict(base, **(env or {}))
+    return subprocess.run(
+        [str(script), *argv[1:]], capture_output=True, text=True,
+        env=run_env, timeout=timeout,
+    )
+
+
 # 顶层辅助函数：编译 FIXTURE_C 指定的 C 源码。
 def clang(target, *archs):
     src = FIXTURE_C
@@ -938,6 +954,32 @@ def suite_badge_refresh(root, home, arm_bin):
     check("badge-refresh is idempotent when the badge matches",
           fields(r).get("changed") == "no" and fields(r).get("state") == "ready",
           "changed=no", (fields(r), r.stderr[-160:]))
+
+    # ---- 图标源优先级：包内 .icns > .app ----------
+    # 目标是 arm64-only（在本机跑不起来）。直接拿 .app 去渲染时，NSWorkspace 会把系统对
+    # “不可执行应用”的半透明蒙层一并烤进图标，角标图标就天生带着“不可执行”的外观。
+    # bundle_icon_source 必须先选中包内 .icns，把这条真机 bug 钉住。
+    src_icns = store / "Contents" / "Resources" / "AppIcon.icns"
+    src_icns.parent.mkdir(parents=True, exist_ok=True)
+    rr = run_script(["render-icon.sh", str(src_icns), "ready", ""], env=base)
+    check("badge-refresh fixture can generate a source .icns",
+          rr.returncode == 0 and src_icns.exists(),
+          "exit=0 + file", (rr.returncode, rr.stderr[-160:]))
+
+    # 把状态改回与现状不符，让 badge-refresh 真的走一次重绘（才会打印 icon_source）。
+    (installer_home / "state.json").write_text(
+        json.dumps({"schema": 1, "apps": [{
+            "bundle_id": "com.refresh", "display_name": "Ref", "arch": "arm64-only",
+            "store_path": "apps/Ref.app", "wrapper_path": None,
+            "source_kind": "app", "source_mode": "copied", "origin_path": "/tmp/Ref.app",
+            "runtime": {"sysroot": "", "dyld": ""}, "badge_state": "error",
+            "installed_at": "2026-01-01T00:00:00Z"}]}),
+        encoding="utf-8")
+    r = st("badge-refresh", str(wrap), env=env)
+    out = fields(r)
+    check("badge-refresh prefers the bundle .icns over the .app",
+          out.get("icon_source", "").endswith("AppIcon.icns"),
+          "icon_source=.../AppIcon.icns", out)
 
 
 # ===========================================================================
