@@ -1,0 +1,243 @@
+// Maclator 的外壳启动器：一个极小的 AppKit 程序，唯一职责是“把 maclator 拉起来并盯住它”。
+//
+// 为什么需要它，而不是让系统直接打开 arm64 原包：见 design D13。极简地说，只有宿主架构的
+// 外壳被 LaunchServices 打开时，系统才把进程归属到外壳条目，arm64 原包才不会被画上
+// “不能在本机执行”的覆盖层。
+//
+// 它必须自己活着直到 maclator 退出（D26）：只有这样才能同时做到
+//   1) 把 maclator 的 stdout/stderr 接进日志；
+//   2) maclator 启动失败时弹窗，而不是静默退出；
+//   3) 应用运行期间 Dock 上一直是带角标的外壳图标。
+// 所以这里用 fork/exec + waitpid，而不是 exec 把自己替换掉。
+//
+// 配置全部从外壳自己的 Info.plist 读（D16），不读 ~/.maclator/state.json：
+// 状态文件坏了、版本不兼容、被别人改过，都不该让用户的应用打不开。
+
+#import <AppKit/AppKit.h>
+#import <Foundation/Foundation.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+extern char **environ;
+
+static pid_t g_child = 0;
+
+// Info.plist 里的键。名字统一带 Maclator 前缀，避免和原应用自己的键撞上。
+static NSString *const kKeyTarget   = @"MaclatorTargetApp";   // 受管存储里的原包路径
+static NSString *const kKeyBinary   = @"MaclatorBinary";      // maclator 的绝对路径（不走 PATH）
+static NSString *const kKeySysroot  = @"MaclatorSysroot";     // 可为空
+static NSString *const kKeyDyld     = @"MaclatorDyld";        // 可为空，空则用宿主 /usr/lib/dyld
+static NSString *const kKeyLogBase  = @"MaclatorLogBase";     // 日志文件基名（与 bundle id 无关）
+
+// ~/.maclator 必须和 installer-tool.sh 指向同一个地方。NSHomeDirectory() 会**忽略** $HOME
+// （实测：HOME=/tmp/x 时它仍返回 /Users/xlight），而工具侧用的是 $HOME，两边会不一致。
+// 所以优先认 $HOME，没有才退回 NSHomeDirectory()。
+static NSString *user_home(void) {
+    const char *home = getenv("HOME");
+    if (home && *home) return [NSString stringWithUTF8String:home];
+    return NSHomeDirectory();
+}
+
+static NSString *log_directory(void) {
+    return [user_home() stringByAppendingPathComponent:@".maclator/logs"];
+}
+
+// 每次启动一个独立日志文件：同一应用并发启动时互不覆盖（D14）。基名由安装器用原包路径的
+// 哈希算出，所以不依赖 bundle id（D24）。
+static NSString *log_path_for(NSString *base) {
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    char stamp[32];
+    strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tm);
+    NSString *name = [NSString stringWithFormat:@"%@-%s-%d.log", base, stamp, (int)getpid()];
+    return [log_directory() stringByAppendingPathComponent:name];
+}
+
+// 失败必须看得见（D19）。外壳自己不会出现在终端里，所以除了弹窗没有别的办法通知用户。
+static void report_failure(NSString *title, NSString *body) {
+    NSApplication *app = [NSApplication sharedApplication];
+    // 用 regular 策略：应用运行期间 Dock 上要保持带角标的外壳图标（D5/D13）。
+    [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+    [app activateIgnoringOtherApps:YES];
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = title;
+    alert.informativeText = body;
+    [alert addButtonWithTitle:@"好"];
+    [alert runModal];
+}
+
+// 外壳被强制退出时，maclator 不能变成看不见的孤儿进程（D26）。收到终止请求就先带走整个
+// 子进程组，再退出。
+static void on_terminate(int sig) {
+    (void)sig;
+    if (g_child > 0) {
+        killpg(g_child, SIGTERM);
+        // 给它一点时间自己收尾，别一上来就 SIGKILL。
+        for (int i = 0; i < 40; i++) {
+            int status = 0;
+            if (waitpid(g_child, &status, WNOHANG) == g_child) {
+                _exit(0);
+            }
+            usleep(50 * 1000);
+        }
+        killpg(g_child, SIGKILL);
+    }
+    _exit(0);
+}
+
+static void write_all(int fd, const char *text) {
+    size_t len = strlen(text);
+    while (len > 0) {
+        ssize_t n = write(fd, text, len);
+        if (n <= 0) return;
+        text += n;
+        len -= (size_t)n;
+    }
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        NSBundle *bundle = [NSBundle mainBundle];
+        NSString *target  = [bundle objectForInfoDictionaryKey:kKeyTarget];
+        NSString *binary  = [bundle objectForInfoDictionaryKey:kKeyBinary];
+        NSString *sysroot = [bundle objectForInfoDictionaryKey:kKeySysroot];
+        NSString *dyld    = [bundle objectForInfoDictionaryKey:kKeyDyld];
+        NSString *logbase = [bundle objectForInfoDictionaryKey:kKeyLogBase];
+
+        if (target.length == 0 || binary.length == 0) {
+            report_failure(@"这个外壳没有配置好",
+                           @"缺少原应用或 maclator 的路径。请用 Maclator Installer 重新安装这个应用。");
+            return 1;
+        }
+        if (logbase.length == 0) logbase = @"maclator";
+
+        // 日志目录不可写不能阻止启动（D14）：失败就退化成“没有日志”，继续跑。
+        [[NSFileManager defaultManager] createDirectoryAtPath:log_directory()
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:NULL];
+        NSString *logPath = log_path_for(logbase);
+        int logfd = open(logPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+
+        // 参数卫生（D20）：访达可能追加 -psn_0_<pid>，不能把它转给 guest。
+        NSMutableArray<NSString *> *forwarded = [NSMutableArray array];
+        for (int i = 1; i < argc; i++) {
+            if (strncmp(argv[i], "-psn_", 5) == 0) continue;
+            [forwarded addObject:[NSString stringWithUTF8String:argv[i]] ?: @""];
+        }
+
+        // maclator 必须存在且可执行；缺失时说清楚去哪儿装，而不是无声退出（D19）。
+        if (access(binary.fileSystemRepresentation, X_OK) != 0) {
+            NSString *body = [NSString stringWithFormat:
+                @"找不到可执行的 maclator：\n%@\n\n请先安装 maclator（scripts/install.sh 会装到 ~/bin）。",
+                binary];
+            if (logfd >= 0) {
+                write_all(logfd, [[NSString stringWithFormat:@"maclator not found: %@\n", binary] UTF8String]);
+                close(logfd);
+            }
+            report_failure(@"无法启动：maclator 缺失", body);
+            return 1;
+        }
+
+        // 组装 argv：maclator [--sysroot D] [--dyld P] <原包路径> [用户参数...]
+        // 传包路径而不是可执行文件路径，才能触发 app-launch 的 Chromium 自动判定（D6）。
+        NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:binary];
+        if (sysroot.length > 0) {
+            [args addObject:@"--sysroot"];
+            [args addObject:sysroot];
+        }
+        if (dyld.length > 0) {
+            [args addObject:@"--dyld"];
+            [args addObject:dyld];
+        }
+        [args addObject:target];
+        [args addObjectsFromArray:forwarded];
+
+        char **child_argv = calloc(args.count + 1, sizeof(char *));
+        if (!child_argv) {
+            if (logfd >= 0) close(logfd);
+            report_failure(@"无法启动", @"内存不足。");
+            return 1;
+        }
+        for (NSUInteger i = 0; i < args.count; i++) {
+            child_argv[i] = strdup(args[i].UTF8String ?: "");
+        }
+
+        if (logfd >= 0) {
+            char header[2048];
+            time_t now = time(NULL);
+            struct tm tm;
+            localtime_r(&now, &tm);
+            char stamp[32];
+            strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &tm);
+            snprintf(header, sizeof header, "=== %s\n    %s\n    %s\n\n", stamp,
+                     target.fileSystemRepresentation,
+                     [[args componentsJoinedByString:@" "] UTF8String]);
+            write_all(logfd, header);
+        }
+
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        if (logfd >= 0) {
+            // 子进程的 stdout/stderr 直接落到日志，且和头信息共用一个偏移。
+            posix_spawn_file_actions_adddup2(&actions, logfd, STDOUT_FILENO);
+            posix_spawn_file_actions_adddup2(&actions, logfd, STDERR_FILENO);
+        }
+
+        // 让 maclator 自成进程组：这样外壳被终止时可以整组带走（含它重新拉起的 guest 子进程）。
+        posix_spawnattr_t attr;
+        posix_spawnattr_init(&attr);
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+        posix_spawnattr_setpgroup(&attr, 0);
+
+        signal(SIGTERM, on_terminate);
+        signal(SIGINT, on_terminate);
+        signal(SIGHUP, on_terminate);
+        signal(SIGPIPE, SIG_IGN);
+
+        pid_t pid = 0;
+        int rc = posix_spawn(&pid, binary.fileSystemRepresentation, &actions, &attr,
+                             child_argv, environ);
+        posix_spawnattr_destroy(&attr);
+        posix_spawn_file_actions_destroy(&actions);
+        for (NSUInteger i = 0; i < args.count; i++) free(child_argv[i]);
+        free(child_argv);
+        if (logfd >= 0) close(logfd);
+
+        if (rc != 0) {
+            report_failure(@"无法启动 maclator",
+                           [NSString stringWithFormat:@"posix_spawn 失败（errno %d：%s）。", rc, strerror(rc)]);
+            return 1;
+        }
+
+        g_child = pid;
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            // 被信号打断就继续等，终止请求由 on_terminate 处理。
+        }
+        g_child = 0;
+
+        // maclator 正常结束一律返回 0（包括 guest 自己崩溃），所以非零只可能是它自己没能
+        // 把应用拉起来（D19）。这种情况必须弹窗，否则用户只看到“双击了没反应”。
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
+        if (WIFSIGNALED(status)) return 0;   // 我们主动杀掉它（用户退出外壳），不是错误
+
+        int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        report_failure(@"应用没能启动",
+                       [NSString stringWithFormat:
+                           @"maclator 以退出码 %d 结束。\n\n日志：%@\n\n"
+                           @"常见原因：guest 用户态（sysroot）缺失或版本不符、应用包不完整。",
+                           code, logPath]);
+        return code == 0 ? 1 : code;
+    }
+}

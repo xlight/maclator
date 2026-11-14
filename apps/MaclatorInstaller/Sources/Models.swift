@@ -1,0 +1,97 @@
+// 已安装应用的一条记录：state.json 里的 entry 落到 Swift 侧的模型。
+//
+// 字段与 design D12 的表一一对应；badge_state 之外还有 computed 的 runtimeState，
+// 它是安装器每次打开重算出来的“现在”状态（D28 对账用），与 state.json 里记的“上次”区分开。
+
+import Foundation
+
+/// 单个已安装条目。
+struct InstalledApp: Identifiable, Hashable {
+    var id: String { bundleID }
+
+    var bundleID: String
+    var displayName: String
+    var arch: String
+    var storePath: String?
+    var nativePath: String?
+    var wrapperPath: String?
+    var sourceKind: String
+    var sourceMode: String
+    var originPath: String
+    var runtimeSysroot: String
+    var runtimeDyld: String
+    var badgeState: String
+    var installedAt: String
+
+    /// 打开时重算出来的“现在”状态，可能与 badge_state（“上次渲染时”）不一致。
+    var liveState: AppLiveState = .unknown
+    /// 4.2 的预警文案：badge-state 的 detail 原样展示（简短版）。
+    var liveDetail: String = ""
+
+    init?(dict: [String: Any]) {
+        guard let bundleID = dict["bundle_id"] as? String,
+              let displayName = dict["display_name"] as? String,
+              let arch = dict["arch"] as? String
+        else { return nil }
+        self.bundleID = bundleID
+        self.displayName = displayName
+        self.arch = arch
+        self.storePath = dict["store_path"] as? String
+        self.nativePath = dict["native_path"] as? String
+        self.wrapperPath = dict["wrapper_path"] as? String
+        self.sourceKind = dict["source_kind"] as? String ?? ""
+        self.sourceMode = dict["source_mode"] as? String ?? ""
+        self.originPath = dict["origin_path"] as? String ?? ""
+        if let runtime = dict["runtime"] as? [String: Any] {
+            self.runtimeSysroot = runtime["sysroot"] as? String ?? ""
+            self.runtimeDyld = runtime["dyld"] as? String ?? ""
+        } else {
+            self.runtimeSysroot = ""
+            self.runtimeDyld = ""
+        }
+        self.badgeState = dict["badge_state"] as? String ?? "unknown"
+        self.installedAt = dict["installed_at"] as? String ?? ""
+    }
+
+    var isNative: Bool { arch != "arm64-only" }
+    var canLaunch: Bool { !isNative || wrapperPath != nil }
+}
+
+/// 角标状态机（D5/D21）：就绪 / 会退回软件渲染 / 跑不起来 / 无法判定。
+enum AppLiveState: String {
+    case ready
+    case warning
+    case error
+    case unknown
+
+    init(raw: String) {
+        switch raw {
+        case "ready": self = .ready
+        case "warning": self = .warning
+        case "error": self = .error
+        default: self = .unknown
+        }
+    }
+
+    /// 列表里的状态文案：中文，和《界面与交互》保持一致。
+    func label(detail: String = "") -> String {
+        switch self {
+        case .ready: return "就绪"
+        case .warning: return detail.isEmpty ? "软件渲染" : "软件渲染（\(detail)）"
+        case .error: return detail.isEmpty ? "无法运行" : "无法运行（\(detail)）"
+        case .unknown: return detail.isEmpty ? "未知" : "未知（\(detail)）"
+        }
+    }
+}
+
+/// 诊断状态栏的三项（D11/D17）：maclator 可执行文件、sysroot、Metal 桥。
+struct RuntimeStatus {
+    var maclatorPath: String = ""
+    var maclatorFound = false
+    var sysroot: String = ""
+    var sysrootReady = false
+    var guestVersion: String = ""
+    var bridgeReady = false
+    var bridgeNote = ""
+    var dyld: String = ""
+}

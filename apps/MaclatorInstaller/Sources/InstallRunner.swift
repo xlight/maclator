@@ -1,0 +1,378 @@
+// 安装执行（tasks 3.5–3.7）：确认单 -> 搬运 -> 外壳 -> 注册 -> 写 state。
+//
+// 原则（design）：
+// - 所有文件操作走 installer-tool.sh；外壳生成走 build-wrapper.sh（D7：逻辑只有一份）；
+// - 注册优先用公开的 LSRegisterURL，lsregister 只是兜底，都不行就依赖 /Applications
+//   的自动扫描，绝不因此让安装失败（D7 工具表）；
+// - state 的唯一真相是 ~/.maclator/state.json，写操作经 installer-tool 的互斥与原子写（D12/D22）。
+
+import AppKit
+import CoreServices
+import Foundation
+
+/// 一次安装的确认单：UI 展示与实际执行共用同一份数据。
+struct InstallPlan {
+    enum Mode { case moveDefault, copy }
+
+    /// 用户选中的候选应用（来源识别阶段的产物）
+    let candidate: CandidateApp
+    /// 这个来源的 .dmg 路径（kind == .dmg 时用它去 copy-from-dmg；否则为空）
+    let dmgPath: URL
+    /// 来源类型决定默认选项（D8）：.app 默认移动，.dmg 只能复制
+    let source: InstallCandidate
+    var mode: Mode = .moveDefault
+
+    /// 落盘目标（执行前算好，执行时不再猜）。
+    /// arm64-only → 受管存储；universal → /Applications 原生位置（D18）。
+    let destination: URL
+    /// 是否是 universal（原生安装，不生成外壳）
+    let isNative: Bool
+}
+
+/// 冲突检测的结果（D22/D25）：凡是“不是我建的”，一律不动。
+enum InstallConflict: CustomStringConvertible {
+    /// /Applications 下已有同名条目，但不是本安装器创建的
+    case foreignWrapper(path: URL)
+    /// 受管存储里已有同名 .app
+    case storedCopyExists(path: URL)
+    /// 本安装器的另一条记录已经占了这个外壳路径
+    case ownRecordCollision(bundleID: String)
+    /// 重新安装：同一 bundle id 已存在（走“替换”流程）
+    case reinstall(bundleID: String)
+
+    var description: String {
+        switch self {
+        case .foreignWrapper(let p):
+            return "/Applications 下已有 \(p.lastPathComponent)，但它不是本安装器创建的。请先手动处理（改名或删除），安装器不会覆盖别人的条目。"
+        case .storedCopyExists(let p):
+            return "受管存储里已有 \(p.lastPathComponent)，请先处理它（或先卸载对应应用），安装器不会静默覆盖。"
+        case .ownRecordCollision(let id):
+            return "已安装列表里有另一个应用（\(id)）占了同一个外壳名。请先给它换名或卸载，再继续。"
+        case .reinstall(let id):
+            return "该应用已安装（\(id)）。继续将替换受管副本与外壳，而不是产生第二条记录。"
+        }
+    }
+}
+
+/// 安装编排器：串行跑完 确认 -> 搬运 -> 外壳 -> 注册 -> 写 state。
+/// 耗时部分全部在后台线程，UI 只收进度回调（D15：不确定进度条 + 取消）。
+final class InstallRunner {
+    private let tool: InstallerTool
+    private let scriptsDir: URL
+    private var cancelled = false
+    /// 外壳与原生应用的安装根目录。默认 /Applications；测试时注入临时目录，
+    /// 避免自检碰到真实系统目录。internal 以便临时驱动构造隔离实例（验证完即删）。 
+    internal let applicationsDir: URL
+
+    init(tool: InstallerTool, scriptsDir: URL,
+         applicationsDir: URL = URL(fileURLWithPath: "/Applications", isDirectory: true))
+    {
+        self.tool = tool
+        self.scriptsDir = scriptsDir
+        self.applicationsDir = applicationsDir
+    }
+
+    func cancel() { cancelled = true }
+
+    // MARK: - 冲突检测（D22/D25）
+
+    /// 返回 nil 表示无冲突，可以继续。
+    func checkConflicts(bundleID: String, displayName: String, wrapperName: String) throws -> InstallConflict? {
+        // 1. 查 state：同一 bundle id 已存在 → 走重新安装
+        let list = try tool.run("state-list")
+        if list.keys.contains(bundleID) {
+            return .reinstall(bundleID: bundleID)
+        }
+        // 2. 查本安装器的其它记录是否占了同一个外壳路径
+        let idsOut = try tool.runText("state-list")
+        for line in idsOut.components(separatedBy: "\n") {
+            let id = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, id != bundleID else { continue }
+            let raw = try tool.runText("state-get", id)
+            if let data = raw.data(using: .utf8),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let wp = dict["wrapper_path"] as? String,
+               (wp as NSString).lastPathComponent == wrapperName + ".app"
+            {
+                return .ownRecordCollision(bundleID: id)
+            }
+        }
+        // 3. /Applications 下已有同名但不是本安装器创建的 → 停下
+        let wrapperURL = applicationsDir.appendingPathComponent("\(wrapperName).app", isDirectory: true)
+        if FileManager.default.fileExists(atPath: wrapperURL.path) {
+            let marker = wrapperURL.appendingPathComponent("Contents/Info.plist")
+            let owned: Bool
+            if let plist = NSDictionary(contentsOf: marker),
+               let bid = plist["CFBundleIdentifier"] as? String,
+               bid.hasPrefix("com.maclator.wrapper.")
+            {
+                // 同是外壳：它属于某个已安装条目吗？属于 → 正常覆盖路径（卸载流程会管）；
+                // 不属于任何条目 → 视同外来。
+                owned = (try? isKnownWrapper(bundleID: bid)) ?? false
+            } else {
+                owned = false
+            }
+            if !owned { return .foreignWrapper(path: wrapperURL) }
+        }
+        return nil
+    }
+
+    private func isKnownWrapper(bundleID: String) throws -> Bool {
+        // 外壳属不属于本安装器，看 state 里有没有一条记录正指着它。
+        // bundle id 形式是 com.maclator.wrapper.<原 id>，逐条比对后端部分。
+        let prefix = "com.maclator.wrapper."
+        let out = try tool.runText("state-list")
+        for line in out.components(separatedBy: "\n") {
+            let id = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else { continue }
+            guard let raw = try? tool.runText("state-get", id),
+                  let data = raw.data(using: .utf8),
+                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let wp = dict["wrapper_path"] as? String
+            else { continue }
+            if (wp as NSString).lastPathComponent == (bundleID as NSString).lastPathComponent { return true }
+            // 同一栏：如果外壳的标识正好对上这条记录，就算它是我们自己的
+            if bundleID.hasPrefix(prefix) {
+                let original = String(bundleID.dropFirst(prefix.count))
+                if id == original { return true }
+            }
+        }
+        return false
+    }
+
+    // MARK: - 安装执行（后台线程，报告进度，可取消）
+
+    /// 执行一次安装。progress 收到 0...1 之间的不确定进度（D15）；抛出的错原样展示。
+    /// 运行时只解析一次（D17：钉住，各处用同一个）。
+    func install(plan: InstallPlan, arch: ArchKind, identity: InstallerIdentity,
+                 onProgress: @escaping (Double, String) -> Void) throws
+    {
+        cancelled = false
+        onProgress(0.05, "正在解析运行时…")
+        let runtime = try resolveRuntime()
+
+        onProgress(0.10, "正在准备…")
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let storeApps = home.appendingPathComponent(".maclator/apps", isDirectory: true)
+        try FileManager.default.createDirectory(at: storeApps, withIntermediateDirectories: true)
+
+        if cancelled { throw InstallError.cancelled }
+        onProgress(0.15, "正在搬运应用包…")
+        let storeURL = try landSource(plan: plan, to: storeApps)
+
+        if cancelled { cleanupPartial(storeURL: storeURL, plan: plan); throw InstallError.cancelled }
+
+        if arch == .universal {
+            // universal 按原生应用装进 /Applications（D18）：没有外壳，没有桥，没有角标。
+            try installNative(candidate: plan.candidate, displayName: identity.displayName,
+                              move: plan.mode == .moveDefault)
+            try recordState(bundleID: identity.bundleID, plan: plan, storePath: nil,
+                            wrapperPath: nil, nativePath: plan.destination.path, arch: arch,
+                            runtime: ["sysroot": runtime.sysroot, "dyld": runtime.dyld], badgeState: "ready")
+            onProgress(1.0, "安装完成")
+            return
+        }
+
+        onProgress(0.55, "正在生成外壳…")
+        let wrapperURL = try buildWrapper(plan: plan, identity: identity,
+                                          storeURL: storeURL, runtime: runtime)
+
+        onProgress(0.8, "正在注册…")
+        register(wrapperURL)
+
+        onProgress(0.9, "正在写入状态…")
+        let badge = (try? badgeState(for: storeURL)) ?? "unknown"
+        try recordState(bundleID: identity.bundleID, plan: plan,
+                        storePath: relativeToHome(storeURL), wrapperPath: wrapperURL.path,
+                        nativePath: nil, arch: arch,
+                        runtime: ["sysroot": runtime.sysroot, "dyld": runtime.dyld], badgeState: badge)
+        onProgress(1.0, "安装完成")
+    }
+
+    // MARK: - 步骤
+
+    private func relativeToHome(_ url: URL) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if url.path.hasPrefix(home + "/") { return String(url.path.dropFirst(home.count + 1)) }
+        return url.path
+    }
+
+    private func landSource(plan: InstallPlan, to storeApps: URL) throws -> URL {
+        let src = plan.candidate.bundleURL
+        let dst = plan.destination
+        let tool = self.tool
+        if plan.source.kind == .dmg {
+            // .dmg 只能从挂载点复制出来，不可移动（D8）。
+            let f = try tool.run("copy-from-dmg", plan.dmgPath.path, dst.path)
+            guard f["copied"] != nil else {
+                throw InstallError.failed("从镜像复制失败：\(f)")
+            }
+            return dst
+        }
+        if FileManager.default.fileExists(atPath: dst.path) {
+            throw InstallError.conflict("目标已存在：\(dst.lastPathComponent)，安装器不会覆盖")
+        }
+        switch plan.mode {
+        case .moveDefault:
+            let f = try tool.run("move-app", src.path, dst.path)
+            guard f["moved"] != nil else { throw InstallError.failed("移动失败：\(f)") }
+            return dst
+        case .copy:
+            let f = try tool.run("copy-app", src.path, dst.path)
+            guard f["copied"] != nil else { throw InstallError.failed("复制失败：\(f)") }
+            return dst
+        }
+    }
+
+    private func installNative(candidate: CandidateApp, displayName: String, move: Bool) throws {
+        // universal 应用直接落到用户可见的位置。
+        let dst = applicationsDir.appendingPathComponent("\(displayName).app", isDirectory: true)
+        if FileManager.default.fileExists(atPath: dst.path) {
+            throw InstallError.conflict("/Applications 下已存在 \(dst.lastPathComponent)，安装器不会覆盖")
+        }
+        let verb = move ? "move-app" : "copy-app"
+        let f = try tool.run(verb, candidate.bundleURL.path, dst.path)
+        guard f[move ? "moved" : "copied"] != nil else { throw InstallError.failed("安装原生应用失败：\(f)") }
+    }
+
+
+    struct ResolvedRuntime { var sysroot = ""; var dyld = "" }
+
+    private func resolveRuntime() throws -> ResolvedRuntime {
+        let f = try tool.run("runtime")
+        return ResolvedRuntime(sysroot: f["sysroot"] ?? "", dyld: f["dyld"] ?? "")
+    }
+
+    /// 落盘后用 installer-tool 判一次真实状态，写进 state 的 badge_state（D5）。
+    /// 用已落盘的包判（不是源包），落盘后源包可能已经不在了。
+    private func badgeState(for storeURL: URL) throws -> String {
+        let f = try tool.run("badge-state", storeURL.path)
+        return f["state"] ?? "unknown"
+    }
+
+    /// 按最终落盘路径重算日志基名（D24），完成后写回外壳的 Info.plist。
+    /// build-wrapper.sh 已把 --log-base 写进去；这里做的是“搬运后再校准”。
+    private func refreshLogBase(wrapper: URL, storePath: String) {
+        let f = try? tool.run("log-name", storePath)
+        guard let base = f?["log_name"], !base.isEmpty else { return }
+        let plistURL = wrapper.appendingPathComponent("Contents/Info.plist")
+        guard var dict = NSDictionary(contentsOf: plistURL) as? [String: Any] else { return }
+        dict["MaclatorLogBase"] = base
+        (dict as NSDictionary).write(to: plistURL, atomically: true)
+    }
+
+    private func buildWrapper(plan: InstallPlan, identity: InstallerIdentity,
+                             storeURL: URL, runtime: ResolvedRuntime) throws -> URL
+    {
+        // 外壳名：净化过的显示名 + .app，落到安装根目录。
+        var wrapperName = identity.wrapperFileName
+        var wrapperURL = applicationsDir.appendingPathComponent("\(wrapperName).app", isDirectory: true)
+        if FileManager.default.fileExists(atPath: wrapperURL.path) {
+            // 同名但不属于任何条目 → 3.6 的冲突检测在前面已经拦过；这里是最后一道保险。
+            let alt = "\(wrapperName) (2).app"
+            wrapperURL = applicationsDir.appendingPathComponent(alt, isDirectory: true)
+            if FileManager.default.fileExists(atPath: wrapperURL.path) {
+                throw InstallError.conflict("/Applications 下已有 \(wrapperName).app")
+            }
+            wrapperName = (alt as NSString).deletingPathExtension
+        }
+
+        let builder = scriptsDir.appendingPathComponent("build-wrapper.sh").path
+        var args = [builder, wrapperURL.path,
+                    "--target=\(storeURL.path)",
+                    "--binary=\(resolvedMaclator())",
+                    "--log-base=\(identity.logBase)",
+                    "--bundle-id=\(identity.wrapperBundleID)",
+                    "--name=\(wrapperName)",
+                    "--display-name=\(identity.displayName)",
+                    "--target-bundle-id=\(identity.bundleID)"]
+        if !runtime.sysroot.isEmpty { args.append("--sysroot=\(runtime.sysroot)") }
+        if !runtime.dyld.isEmpty && runtime.dyld != "/usr/lib/dyld" { args.append("--dyld=\(runtime.dyld)") }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = args
+        let errPipe = Pipe()
+        process.standardError = errPipe
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            throw InstallError.failed("生成外壳失败：\(err)")
+        }
+        // build-wrapper 生成的外壳带了一个占位 logBase；落盘路径已定，按 D24 换成正确的。
+        if identity.logBase == "pending" {
+            refreshLogBase(wrapper: wrapperURL, storePath: storeURL.path)
+        }
+        return wrapperURL
+    }
+
+    private func resolvedMaclator() -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let p = home.appendingPathComponent("bin/maclator").path
+        if FileManager.default.isExecutableFile(atPath: p) { return p }
+        return "/usr/local/bin/maclator"
+    }
+
+    private func register(_ wrapper: URL) {
+        // 首选公开 API（D7）；失败就走工具的 lsregister 兜底；再失败就依赖自动扫描，不报错。
+        let url = wrapper as CFURL
+        if LSRegisterURL(url, true) == noErr { return }
+        _ = try? tool.run("register", wrapper.path)
+    }
+
+    private func recordState(bundleID: String, plan: InstallPlan, storePath: String?,
+                            wrapperPath: String?, nativePath: String?, arch: ArchKind,
+                            runtime: [String: String], badgeState: String) throws
+    {
+        let entry: [String: Any] = [
+            "bundle_id": bundleID,
+            "display_name": plan.candidate.bundleURL.deletingPathExtension().lastPathComponent,
+            "arch": arch == .arm64Only ? "arm64-only" : "universal",
+            "store_path": storePath as Any,
+            "native_path": nativePath as Any,
+            "wrapper_path": wrapperPath as Any,
+            "source_kind": String(describing: plan.source.kind),
+            "source_mode": plan.mode == .moveDefault ? "moved" : "copied",
+            "origin_path": plan.source.kind == .dmg ? plan.dmgPath.path : plan.candidate.bundleURL.path,
+            "runtime": runtime,
+            "badge_state": badgeState,
+            "installed_at": ISO8601DateFormatter().string(from: Date()),
+        ]
+        let data = try JSONSerialization.data(withJSONObject: entry)
+        _ = try tool.run("state-put", bundleID, stdin: String(data: data, encoding: .utf8))
+    }
+
+    private func cleanupPartial(storeURL: URL, plan: InstallPlan) {
+        // 取消或中途失败：删掉已落盘的半成品（D15）。复制模式的源文件本来就没动，无需处理。
+        if plan.mode == .moveDefault { try? FileManager.default.removeItem(at: storeURL) }
+    }
+}
+
+enum InstallError: Error, CustomStringConvertible {
+    case cancelled
+    case conflict(String)
+    case failed(String)
+
+    var description: String {
+        switch self {
+        case .cancelled: return "已取消，半成品已清理"
+        case .conflict(let s): return s
+        case .failed(let s): return s
+        }
+    }
+}
+
+/// 身份信息：安装确认单与外壳生成共用（1.2 净化后的结果）。
+struct InstallerIdentity {
+    /// bundle id（原应用的）
+    let bundleID: String
+    /// 外壳文件名基（已净化，不含 .app）
+    let wrapperFileName: String
+    /// 展示名（Info.plist 的 CFBundleDisplayName/CFBundleName）
+    let displayName: String
+    /// 外壳的 bundle id（com.maclator.wrapper.*）
+    let wrapperBundleID: String
+    /// 日志基名（路径哈希，与 bundle id 无关）
+    let logBase: String
+}

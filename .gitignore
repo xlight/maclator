@@ -7,3 +7,5 @@ gpu/out/
 .claude/
 .agents/
 openspec/
+apps/MaclatorInstaller/.build/
+build/
