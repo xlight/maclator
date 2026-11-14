@@ -221,5 +221,25 @@ else
   fi
 fi
 
+# --- 版本清单 ----------------------------------------------------------------------------
+# 目录名只带 build（22G120__Mac14,2），磁盘上没有任何东西说明这份 cache 来自哪个 macOS
+# 版本。安装器需要它才能在应用要求更新的 guest 时给出预警，所以把版本记在 cache 旁边（D11）。
+# dyld 路径也一并记下：跨大版本时要用这份 cache 自己的 dyld，而不是宿主的那个。
+DYLD_FIELD=""
+[ -f "$DEST/dyld" ] && DYLD_FIELD=$DEST/dyld
+MANIFEST_VERSION=${VERSION:-}
+# 目录名形如 <build>__<device>；BUILD 在某些分支（cache 已存在、AppleDB 没查到）可能是空的，
+# 那就从目录名里取，反正它才是真实结果。
+MANIFEST_BUILD=${BUILD:-}
+[ -n "$MANIFEST_BUILD" ] || MANIFEST_BUILD=$(basename "$DEST" | sed 's/__.*//')
+MANIFEST=$DEST/sysroot.json
+if [ -d "$DEST" ]; then
+  {
+    printf '{"schema":1,"version":"%s","build":"%s","device":"%s","dyld":"%s"}\n' \
+      "$MANIFEST_VERSION" "$MANIFEST_BUILD" "$DEVICE" "$DYLD_FIELD"
+  } > "$MANIFEST" 2>/dev/null && log "sysroot: $MANIFEST" || \
+    log "warning: could not write $MANIFEST"
+fi
+
 log ""
 log "done. Next: maclator ./some-arm64-binary"
