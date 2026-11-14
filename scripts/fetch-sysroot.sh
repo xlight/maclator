@@ -38,9 +38,13 @@ ipsw_candidates() {
 }
 
 IPSW=
+# 不用进程替换 < <(...)：/bin/sh（bash 3.2）在解析期直接报语法错误。
+_ipsw_list=$(ipsw_candidates)
 while IFS= read -r candidate; do
   if [ -x "$candidate" ]; then IPSW=$candidate; break; fi
-done < <(ipsw_candidates)
+done <<EOF
+$_ipsw_list
+EOF
 [ -n "$IPSW" ] || die "ipsw not found. Install it: brew install blacktop/tap/ipsw  (or https://github.com/blacktop/ipsw/releases)"
 
 # --- version discovery -----------------------------------------------------------------
@@ -113,6 +117,7 @@ else
 
   OK=0
   TRIED=0
+  _ipsw_list2=$(ipsw_candidates)
   while IFS= read -r candidate; do
     [ -x "$candidate" ] || continue
     TRIED=$((TRIED + 1))
@@ -128,7 +133,9 @@ else
     fi
     sed 's/^/  /' "$TMP/last.log" >&2
     break
-  done < <(ipsw_candidates)
+  done <<EOF
+$_ipsw_list2
+EOF
 
   if [ "$OK" = 0 ]; then
     [ "$TRIED" -gt 0 ] || die "no ipsw binary found on PATH"

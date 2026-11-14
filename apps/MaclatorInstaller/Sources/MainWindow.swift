@@ -6,7 +6,7 @@
 import AppKit
 
 final class MainWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate,
-    NSTextFieldDelegate, NSOpenSavePanelDelegate
+    NSTextFieldDelegate, NSOpenSavePanelDelegate, NSWindowDelegate
 {
     private let tool: InstallerTool
     private var apps: [InstalledApp] = []
@@ -32,6 +32,8 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     private var pendingSourceURL: URL?
     private var pendingDmgURL: URL?
     private var pendingMode: InstallPlan.Mode = .moveDefault
+    /// 当前安装会话的探测器。它持有解包临时目录，安装结束时回收（.app / .dmg 无临时产物）。
+    private var pendingInspector: SourceInspector?
     private let confirmSheet = NSAlert()
 
     init(tool: InstallerTool) {
@@ -83,6 +85,12 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         scroll.hasVerticalScroller = true
         tableView.delegate = self
         tableView.dataSource = self
+        // NSTableView() 的初始 frame 是零尺寸；直接当 documentView 会得到一个永远看不到的列表。
+        // 给一个非零 frame + 宽度跟随，行数为 0 时也不会报错。
+        tableView.frame = NSRect(x: 0, y: 0, width: 604, height: 200)
+        tableView.autoresizingMask = [.width]
+        tableView.rowHeight = 26
+        tableView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
         nameCol.title = "已安装应用"
         nameCol.width = 596
@@ -144,12 +152,19 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             scroll.bottomAnchor.constraint(equalTo: actionStack.topAnchor, constant: -8),
+            // actionStack 必须自己钉住上下两端：之前只给了 trailing，导致它的纵向位置
+            // 欠定——Auto Layout 把按钮摆到了窗口中间，列表区被挤成一条，列表看起来是空的。
+            actionStack.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 16),
             actionStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            actionStack.bottomAnchor.constraint(equalTo: statusStack.topAnchor, constant: -8),
 
             statusStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             statusStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             statusStack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
         ])
+        // 状态栏高度由内容决定，它自己钉住底部后，上面的 actionStack 才有可靠的参照。
+        statusStack.setContentHuggingPriority(.defaultHigh, for: .vertical)
+        actionStack.setContentHuggingPriority(.defaultHigh, for: .vertical)
     }
 
     // MARK: - 启动流程：解析运行时、读列表、对账
@@ -159,11 +174,11 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         reloadApps()
         reconcileOnOpen()
         flagRuntimeDrift()
-        tableView.reloadData()
+        reloadTable()
         // 状态判定要给每个应用各起一个子进程，放到后台做，做完再刷新列表（不阻塞窗口出现）。
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.assessApps()
-            DispatchQueue.main.async { [weak self] in self?.tableView.reloadData() }
+            DispatchQueue.main.async { [weak self] in self?.reloadTable() }
         }
     }
 
@@ -236,7 +251,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         } catch {
             apps = []
         }
-        tableView.reloadData()
+        reloadTable()
     }
 
     /// 只读模式：state 文件不可读时，列表可见但修改类动作全置灰，顶部一条持续提示。
@@ -311,6 +326,33 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
 
     // MARK: - 列表
 
+    /// 列表刷新：重画行，并把表格高度贴合内容。
+    /// 不贴合的后果很具体：NSTableView 是 flipped 的，行从 frame 顶部往下画；
+    /// frame 太高时第一行会跑到可视区之外，看起来就是“列表是空的”。
+    private func reloadTable() {
+        tableView.reloadData()
+        fitTableHeight()
+    }
+
+    private func fitTableHeight() {
+        guard let scroll = tableView.enclosingScrollView else { return }
+        let rows = CGFloat(numberOfRows(in: tableView))
+        let needed = rows * (tableView.rowHeight + tableView.intercellSpacing.height)
+        var f = tableView.frame
+        f.size.height = max(needed, scroll.contentView.bounds.height)
+        f.size.width = scroll.contentView.bounds.width
+        tableView.frame = f
+    }
+
+    override func windowDidLoad() {
+        super.windowDidLoad()
+        window?.delegate = self
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        fitTableHeight()
+    }
+
     func numberOfRows(in tableView: NSTableView) -> Int {
         max(apps.count, 1)
     }
@@ -369,6 +411,21 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         return apps[row]
     }
 
+    /// 卸载进度（5.1 需要“卸载后 `open <外壳路径>` 不再命中”；这里在删除前先终止正在运行的实例）。
+    private func terminateIfRunning(_ app: InstalledApp) {
+        // 通过 bundle id 找正在运行的实例并请求退出；失败不阻塞卸载。
+        let running = NSWorkspace.shared.runningApplications
+        let target = app.isNative ? app.nativePath : app.wrapperPath
+        for r in running {
+            if let u = r.bundleURL?.path, let t = target, u == t {
+                r.terminate()
+            }
+            if let bid = r.bundleIdentifier, bid == "com.maclator.wrapper." + app.bundleID {
+                r.terminate()
+            }
+        }
+    }
+
     /// 运行：必须走系统启动机制（open <外壳路径>），不能直接 exec 外壳可执行文件（D13）。
     @objc private func runSelected() {
         guard let app = selectedInstalledApp else { singleLine.stringValue = "请先在列表里选中一个应用"; return }
@@ -409,6 +466,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         do {
+            terminateIfRunning(app)
             if let w = app.wrapperPath {
                 _ = try? tool.run("unregister", w)
                 try? FileManager.default.removeItem(atPath: w)
@@ -437,6 +495,8 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     }
 
     private func acceptSource(url: URL) {
+        // 换一个来源就丢掉上一轮的临时产物（.zip 的解包目录）。
+        finishInspection()
         singleLine.stringValue = "已选择：\(url.lastPathComponent)，正在识别…"
         installing = true
         progress.startAnimation(nil)
@@ -448,6 +508,12 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     // MARK: - 安装确认与执行（3.4/3.5/3.6/3.7）
 
     private func inspector() -> SourceInspector { SourceInspector(tool: tool) }
+
+    /// 回收当前会话的临时产物（.zip 解包目录）。挂载点由 mount/unmount 自己配对。
+    private func finishInspection() {
+        pendingInspector?.cleanup()
+        pendingInspector = nil
+    }
 
     private func scriptsDir() -> URL {
         URL(fileURLWithPath: #file)
@@ -462,19 +528,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     private func resolveSource(url: URL) {
         do {
             let inspector = inspector()
-            let candidates: [CandidateApp]
-            let kind: InstallCandidate.Kind
-            switch url.pathExtension.lowercased() {
-            case "dmg":
-                kind = .dmg
-                candidates = try inspector.inspect(url: url)
-            case "zip":
-                kind = .zip
-                candidates = try inspector.inspect(url: url)
-            default:
-                kind = .app
-                candidates = try inspector.inspect(url: url)
-            }
+            let candidates = try inspector.inspect(url: url)
             var chosen = candidates
             var multiNote = ""
             if candidates.count > 1 {
@@ -486,11 +540,16 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
                 chosen = Array(candidates.prefix(1))
             }
             guard let first = chosen.first else { return }
-            let (arch, _) = try inspector.classify(first.bundleURL)
+            // 不再二次探测：inspect() 已把 arch / identity / 体积全部快照好。
+            // （DMG 在 inspect 返回时已卸载，这里再调 arch 只会得到
+            //  “not an application bundle”，这就是之前拖 DMG 失败的根因。）
+            let kind = first.kind
+            let arch = first.arch
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.progress.stopAnimation(nil)
                 self.installing = false
+                self.pendingInspector = inspector
                 self.pendingCandidates = candidates
                 self.pendingKind = kind
                 self.pendingSourceURL = url
@@ -505,6 +564,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
                 self.installing = false
                 self.singleLine.textColor = .systemRed
                 self.singleLine.stringValue = self.friendlyError(String(describing: error))
+                self.finishInspection()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
                     self?.singleLine.textColor = .labelColor
                 }
@@ -514,16 +574,10 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     private func showConfirmation(candidate: CandidateApp, kind: InstallCandidate.Kind,
                                   arch: ArchKind, note: String)
     {
-        let fm = FileManager.default
         let displayName = candidate.bundleURL.deletingPathExtension().lastPathComponent
 
-        var total: UInt64 = 0
-        if let e = fm.enumerator(at: candidate.bundleURL, includingPropertiesForKeys: [.fileSizeKey]) {
-            for case let f as URL in e {
-                total += (try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(UInt64.init) ?? 0
-            }
-        }
-        let size = ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file)
+        // 体积用探测期快照：.dmg 的候选路径此时已随 unmount 消失，现场枚举只会得到 0。
+        let size = ByteCountFormatter.string(fromByteCount: Int64(candidate.size), countStyle: .file)
         let target: String
         switch arch {
         case .arm64Only:
@@ -547,11 +601,14 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         alert.addButton(withTitle: kind == .dmg ? "复制安装" : "移动安装（默认）")
         if kind != .dmg { alert.addButton(withTitle: "复制安装") }
         alert.addButton(withTitle: "取消")
+        // Escape 就是取消（spec：确认单上 Return 走主按钮、Escape 取消）。
+        // NSAlert 只认按钮的 keyEquivalent，所以要显式挂到最后一个按钮上。
+        alert.buttons.last?.keyEquivalent = "\u{1b}"
         let response = alert.runModal()
         if response == .alertFirstButtonReturn {
-            startInstall(candidate: candidate, kind: kind, arch: arch, copy: kind == .dmg ? true : false)
+            startInstall(candidate: candidate, kind: kind, copy: kind == .dmg ? true : false)
         } else if response == .alertSecondButtonReturn, kind != .dmg {
-            startInstall(candidate: candidate, kind: kind, arch: arch, copy: true)
+            startInstall(candidate: candidate, kind: kind, copy: true)
         }
     }
 
@@ -574,23 +631,16 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     }
 
     /// 落盘执行（3.7）：后台线程 + 进度 + 取消 + 回滚。
-    private func startInstall(candidate: CandidateApp, kind: InstallCandidate.Kind,
-                             arch: ArchKind, copy: Bool)
+    /// arch 与 identity 都取自探测期快照（candidate），这里不再调工具去查。
+    private func startInstall(candidate: CandidateApp, kind: InstallCandidate.Kind, copy: Bool)
     {
+        let arch = candidate.arch
         if arch == .intelOnly { return }
         installing = true
         progress.startAnimation(nil)
         singleLine.stringValue = "正在安装 \(candidate.bundleURL.lastPathComponent)…（可随时取消）"
 
-        let identity: InstallerIdentity
-        do {
-            identity = try buildIdentity(for: candidate, arch: arch)
-        } catch {
-            installing = false
-            progress.stopAnimation(nil)
-            showInlineError(String(describing: error))
-            return
-        }
+        let identity = candidate.identity
 
         // 冲突检测先行（3.6）：凡是不是本安装器建的，一律不动。
         let runner = InstallRunner(tool: tool, scriptsDir: scriptsDir())
@@ -618,15 +668,17 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
+                    self.finishInspection()
                     self.installing = false
                     self.progress.stopAnimation(nil)
                     self.singleLine.stringValue = "安装完成：\(identity.displayName)，点图标即可启动"
                     self.reloadApps()
-                    self.tableView.reloadData()
+                    self.reloadTable()
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
+                    self.finishInspection()
                     self.installing = false
                     self.progress.stopAnimation(nil)
                     self.showInlineError(String(describing: error))
@@ -637,37 +689,13 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
 
     private func installDestination(for identity: InstallerIdentity, arch: ArchKind) -> URL {
         if arch == .universal {
+            // 用已净化的文件名，而不是 Info.plist 里的原始 displayName：
+            // 后者是不可信输入，可能带 "/" 或 ".."，直接拼路径能写到 /Applications 以外。
             return URL(fileURLWithPath: "/Applications")
-                .appendingPathComponent("\(identity.displayName).app", isDirectory: true)
+                .appendingPathComponent("\(identity.wrapperFileName).app", isDirectory: true)
         }
         let home = FileManager.default.homeDirectoryForCurrentUser
         return home.appendingPathComponent(".maclator/apps/\(identity.wrapperFileName).app", isDirectory: true)
-    }
-
-    private func buildIdentity(for candidate: CandidateApp, arch: ArchKind) throws -> InstallerIdentity {
-        let f = try tool.run("identity", candidate.bundleURL.path)
-        guard let name = f["name"], !name.isEmpty,
-              let wid = f["wrapper_id"], !wid.isEmpty
-        else { throw InstallError.failed("无法生成外壳身份（identity 无输出）") }
-        // 日志基名必须用落盘后的路径算（D24：与 bundle id 无关，以最终位置为准）。
-        // 落盘路径要等用户确认了安装语义才知道，所以这里先给一个占位，
-        // startInstall 在搬运完成后会用 log-name 重算并写进外壳。见下方的 refreshLogBase。
-        let logName = arch == .arm64Only ? "pending" : "native"
-        // bundle id 取自 identity 的 wrapper id 前缀（去掉 com.maclator.wrapper.）
-        // bundle id 取自 identity 的 wrapper id 前缀（去掉 com.maclator.wrapper.）
-        let prefix = "com.maclator.wrapper."
-        let bid: String
-        if wid.hasPrefix(prefix), !String(wid.dropFirst(prefix.count)).isEmpty {
-            bid = String(wid.dropFirst(prefix.count))
-        } else {
-            bid = ""
-        }
-        return InstallerIdentity(
-            bundleID: bid,
-            wrapperFileName: name,
-            displayName: f["display_name"]?.isEmpty == false ? f["display_name"]! : name,
-            wrapperBundleID: wid,
-            logBase: logName)
     }
 }
 

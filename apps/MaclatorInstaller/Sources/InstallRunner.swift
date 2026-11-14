@@ -164,8 +164,8 @@ final class InstallRunner {
 
         if arch == .universal {
             // universal 按原生应用装进 /Applications（D18）：没有外壳，没有桥，没有角标。
-            try installNative(candidate: plan.candidate, displayName: identity.displayName,
-                              move: plan.mode == .moveDefault)
+            // 注意：landSource 已经把它落到 plan.destination（就是 /Applications/<name>.app），
+            // 这里不能再搬一次——那会撞上“目标已存在”的冲突，把一次正常安装变成失败。
             try recordState(bundleID: identity.bundleID, plan: plan, storePath: nil,
                             wrapperPath: nil, nativePath: plan.destination.path, arch: arch,
                             runtime: ["sysroot": runtime.sysroot, "dyld": runtime.dyld], badgeState: "ready")
@@ -173,15 +173,22 @@ final class InstallRunner {
             return
         }
 
+        // 状态先判，图标再画，最后才拼外壳：build-wrapper 会 ad-hoc 签名，
+        // 签完再往里塞图标会破坏它的资源封印（CodeResources），系统可能拒绝启动。
+        onProgress(0.45, "正在判定运行状态…")
+        let badge = (try? badgeState(for: storeURL)) ?? "unknown"
+
         onProgress(0.55, "正在生成外壳…")
+        let iconStage = renderBadgeIcon(storeURL: storeURL, state: badge)
+        defer { iconStage.map { _ = try? FileManager.default.removeItem(at: $0.deletingLastPathComponent()) } }
         let wrapperURL = try buildWrapper(plan: plan, identity: identity,
-                                          storeURL: storeURL, runtime: runtime)
+                                          storeURL: storeURL, runtime: runtime,
+                                          badgeIcon: iconStage)
 
         onProgress(0.8, "正在注册…")
         register(wrapperURL)
 
         onProgress(0.9, "正在写入状态…")
-        let badge = (try? badgeState(for: storeURL)) ?? "unknown"
         try recordState(bundleID: identity.bundleID, plan: plan,
                         storePath: relativeToHome(storeURL), wrapperPath: wrapperURL.path,
                         nativePath: nil, arch: arch,
@@ -197,7 +204,11 @@ final class InstallRunner {
         return url.path
     }
 
+    /// 落盘：把来源包放到 `plan.destination`。
+    /// - `.dmg` 来源只能从只读挂载点复制（重新 mount 一次，由工具保证卸载，D8）
+    /// - 其余来源按用户选的移动/复制语义处理
     private func landSource(plan: InstallPlan, to storeApps: URL) throws -> URL {
+        _ = storeApps  // 目录已由调用方创建；这里只关心最终目的地
         let src = plan.candidate.bundleURL
         let dst = plan.destination
         let tool = self.tool
@@ -224,17 +235,34 @@ final class InstallRunner {
         }
     }
 
-    private func installNative(candidate: CandidateApp, displayName: String, move: Bool) throws {
-        // universal 应用直接落到用户可见的位置。
-        let dst = applicationsDir.appendingPathComponent("\(displayName).app", isDirectory: true)
-        if FileManager.default.fileExists(atPath: dst.path) {
-            throw InstallError.conflict("/Applications 下已存在 \(dst.lastPathComponent)，安装器不会覆盖")
-        }
-        let verb = move ? "move-app" : "copy-app"
-        let f = try tool.run(verb, candidate.bundleURL.path, dst.path)
-        guard f[move ? "moved" : "copied"] != nil else { throw InstallError.failed("安装原生应用失败：\(f)") }
-    }
+    /// 用 render-icon.sh 现画一张带状态角标的 .icns，返回临时文件路径；失败返回 nil。
+    ///
+    /// 为什么要走 icon-badger 而不是直接抄原包的 .icns：Electron 一类应用经常在
+    /// Info.plist 里声明 CFBundleIconFile 却不真的带那个文件（实测 DeepSeek Harness 就是），
+    /// 抄文件必然抄空。icon-badger 走 NSWorkspace 取系统渲染的图标，没 .icns 也能拿到真图标。
+    private func renderBadgeIcon(storeURL: URL, state: String) -> URL? {
+        let renderer = scriptsDir.appendingPathComponent("render-icon.sh")
+        guard FileManager.default.isExecutableFile(atPath: renderer.path) else { return nil }
 
+        // render-icon.sh 不接受已存在的目标，所以先建空目录再让它写进去。
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("maclator-badge-\(ProcessInfo.processInfo.processIdentifier)-\(state)", isDirectory: true)
+        try? FileManager.default.removeItem(at: tmp)
+        guard (try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)) != nil
+        else { return nil }
+
+        let out = tmp.appendingPathComponent("icon.icns")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [renderer.path, out.path, state, storeURL.path]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        guard (try? process.run()) != nil else { return nil }
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              FileManager.default.fileExists(atPath: out.path) else { return nil }
+        return out
+    }
 
     struct ResolvedRuntime { var sysroot = ""; var dyld = "" }
 
@@ -262,7 +290,8 @@ final class InstallRunner {
     }
 
     private func buildWrapper(plan: InstallPlan, identity: InstallerIdentity,
-                             storeURL: URL, runtime: ResolvedRuntime) throws -> URL
+                             storeURL: URL, runtime: ResolvedRuntime,
+                             badgeIcon: URL? = nil) throws -> URL
     {
         // 外壳名：净化过的显示名 + .app，落到安装根目录。
         var wrapperName = identity.wrapperFileName
@@ -285,7 +314,10 @@ final class InstallRunner {
                     "--bundle-id=\(identity.wrapperBundleID)",
                     "--name=\(wrapperName)",
                     "--display-name=\(identity.displayName)",
-                    "--target-bundle-id=\(identity.bundleID)"]
+                    "--target-bundle-id=\(identity.bundleID)",
+                    // 图标优先级：带角标的现画图标 > 原应用自带的 .icns 拷贝。
+                    // 两者都没有时外壳会用系统通用图标，不报错（build-wrapper 自己 warn）。
+                    badgeIcon != nil ? "--icon=\(badgeIcon!.path)" : "--icon-from=\(storeURL.path)"]
         if !runtime.sysroot.isEmpty { args.append("--sysroot=\(runtime.sysroot)") }
         if !runtime.dyld.isEmpty && runtime.dyld != "/usr/lib/dyld" { args.append("--dyld=\(runtime.dyld)") }
 
@@ -364,7 +396,7 @@ enum InstallError: Error, CustomStringConvertible {
 }
 
 /// 身份信息：安装确认单与外壳生成共用（1.2 净化后的结果）。
-struct InstallerIdentity {
+struct InstallerIdentity: Equatable {
     /// bundle id（原应用的）
     let bundleID: String
     /// 外壳文件名基（已净化，不含 .app）

@@ -31,8 +31,15 @@
 #   installer-tool.sh register <bundle>           -> registered / skipped
 #   installer-tool.sh unregister <bundle>         -> unregistered / skipped
 #
-# 成功退出码为 0，报告错误为 1。`arch` 是唯一一个"文件本身没问题也会失败"的命令
+# 成功退出码为 0，报告错误为 1。`arch` 是唯一一个“文件本身没问题也会失败”的命令
 # （切片组合无法归类时）。
+#
+# 兼容性契约：本文件 MUST 能被 macOS 的 /bin/sh（bash 3.2）直接解析执行。
+# Swift 侧显式用 /bin/sh 调用它（InstallerTool.run /usr/bin/env 会因用户环境而异，
+# 而显式路径是确定的）。因此禁止：进程替换 < <(...) 与 >( ...)、C 风格 for ((;;))、
+# 关联数组 declare/local -A。indexed array、local、$(...)、case/[ ]、trap 都可用
+# （这台机器的 /bin/sh 是 bash 3.2，已逐条验证过）。加新语法前先跑一遍
+# `sh -n` 和 `tests/check_installer_tool.py`。
 set -uo pipefail
 
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -129,14 +136,21 @@ bundle_stem() {  # "Foo.app" -> "Foo"
 
 resolve_main_executable() {  # $1 = bundle root; prints the path, or returns 1 with rows on stderr
   local root=$1
-  local -a exes=()
-  local line
+  local exes='' line count single    # exes 是换行分隔的列表（sh 3.2 也有，见文件头注释）
+  # 不用进程替换 < <(...)：/bin/sh（bash 3.2）在解析期直接报语法错误，
+  # 导致整个脚本一行都执行不了。命令替换同样效果，且不改变语义。
+  exes=$(bundle_executables "$root")
+  count=0; single=''
   while IFS= read -r line; do
-    [ -n "$line" ] && exes+=("$line")
-  done < <(bundle_executables "$root")
+    [ -n "$line" ] || continue
+    count=$((count + 1))
+    [ -z "$single" ] && single=$line
+  done <<EOF
+$exes
+EOF
 
-  if [ "${#exes[@]}" -eq 1 ]; then
-    printf '%s\n' "${exes[0]}"
+  if [ "$count" -eq 1 ]; then
+    printf '%s\n' "$single"
     return 0
   fi
 
@@ -154,16 +168,19 @@ resolve_main_executable() {  # $1 = bundle root; prints the path, or returns 1 w
     return 0
   fi
 
-  if [ "${#exes[@]}" -eq 0 ]; then
+  if [ "$count" -eq 0 ]; then
     printf '%s has no executable in Contents/MacOS\n' "$root" >&2
   else
     # Rust builds the candidate list with ", " as the separator.
     local list=''
     local e
-    for e in "${exes[@]}"; do
-      [ -n "$list" ] && list+=", "
-      list+="$e"
-    done
+    while IFS= read -r e; do
+      [ -n "$e" ] || continue
+      [ -n "$list" ] && list="$list, "
+      list="$list$e"
+    done <<EOF
+$exes
+EOF
     printf '%s has several executables in Contents/MacOS (%s)\n' "$root" "$list" >&2
   fi
   return 1
@@ -735,19 +752,22 @@ plan_field() {  # $1 = 已解析的 plan 文本, $2 = 键
 }
 
 # 版本比大小：把 13.6 / 14.0.1 拆成数字逐段比。字符串比较会把 9.0 当成大于 14.0。
+# 不用 C 风格 for (( ; ; ))：/bin/sh（bash 3.2）解析不了，见文件头注释。
+# 不用 set -- 切分：会覆盖 $1/$2 本身。逐段用 cut 取，简单且不会改参数。
 version_ge() {  # $1 >= $2 ?
-  local IFS=.
-  local -a a=($1) b=($2)
-  local i n=${#a[@]}
-  [ ${#b[@]} -gt "$n" ] && n=${#b[@]}
-  for ((i = 0; i < n; i++)); do
-    local x=${a[i]:-0} y=${b[i]:-0}
+  local v1=$1 v2=$2
+  local i=1 x y
+  while :; do
+    x=$(printf '%s' "$v1" | cut -d. -f"$i" 2>/dev/null)
+    y=$(printf '%s' "$v2" | cut -d. -f"$i" 2>/dev/null)
+    [ -z "$x$y" ] && return 0    # 两边都没了 -> 相等
     case "$x" in ''|*[!0-9]*) x=0;; esac
     case "$y" in ''|*[!0-9]*) y=0;; esac
     [ "$x" -gt "$y" ] && return 0
     [ "$x" -lt "$y" ] && return 1
+    i=$((i + 1))
+    [ "$i" -gt 50 ] && return 0  # 解析上限，防止怪输入死循环
   done
-  return 0
 }
 
 # 把一个应用判成 ready / warning / error / unknown。
@@ -998,11 +1018,15 @@ apps_at_root() {  # $1 = 目录；打印其中所有 .app 目录（不管能不�
 
 launchable_at_root() {  # $1 = 目录；只打印主可执行文件可用的那些
   local p exe
+  local roots
+  roots=$(apps_at_root "$1")
   while IFS= read -r p; do
     [ -n "$p" ] || continue
     exe=$(resolve_main_executable "$p" 2>/dev/null) || continue
     is_executable_file "$exe" && printf '%s\n' "$p"
-  done < <(apps_at_root "$1")
+  done <<EOF
+$roots
+EOF
 }
 
 cmd_copy_from_dmg() {
@@ -1016,29 +1040,50 @@ cmd_copy_from_dmg() {
 
   [ -e "$dst" ] && { echo "unmounted=$mount"; die "destination already exists: $dst"; }
 
-  local -a all=() launchable=()
-  local line
-  while IFS= read -r line; do [ -n "$line" ] && all+=("$line"); done < <(apps_at_root "$mount")
-  while IFS= read -r line; do [ -n "$line" ] && launchable+=("$line"); done < <(launchable_at_root "$mount")
+  # 工具要求 POSIX 可解析：命令替换代替进程替换（解析期兼容 /bin/sh，见文件头注释）。
+  local all='' launchable='' line
+  line=$(apps_at_root "$mount")
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    if [ -n "$all" ]; then all="$all
+$line"; else all="$line"; fi
+  done <<EOF
+$line
+EOF
+  line=$(launchable_at_root "$mount")
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    if [ -n "$launchable" ]; then launchable="$launchable
+$line"; else launchable="$line"; fi
+  done <<EOF
+$line
+EOF
 
   # 有 .app 但主可执行文件不能用，和根本没有 .app 是两回事：前者说明这个应用起不来，
   # 后者才说明这压根不是放应用的镜像。分开报，用户才知道该去修什么。
-  if [ "${#launchable[@]}" -eq 0 ]; then
-    if [ "${#all[@]}" -gt 0 ]; then
-      local why
-      why=$(resolve_main_executable "${all[0]}" 2>&1 >/dev/null | head -1)
+  # 列表用换行分隔的字符串（sh 3.2 无关联数组，见文件头注释）；判空用 test -n。
+  if [ -z "$launchable" ]; then
+    if [ -n "$all" ]; then
+      local why first
+      first=$(printf '%s\n' "$all" | head -1)
+      why=$(resolve_main_executable "$first" 2>&1 >/dev/null | head -1)
       echo "unmounted=$mount"
       die "$dmg holds an application whose main program cannot run ($why)"
     fi
     echo "unmounted=$mount"; die "no application bundle at the root of $dmg"
   fi
-  if [ "${#launchable[@]}" -gt 1 ]; then
+  # 零个或多个用换行行数判断（非空即至少一行）。
+  local launch_count
+  launch_count=$(printf '%s\n' "$launchable" | grep -c .)
+  if [ "$launch_count" -gt 1 ]; then
     warn "the image holds several apps; pick one:" >&2
-    printf '  %s\n' "${launchable[@]}" >&2
+    printf '  %s\n' "$launchable" | sed 's/^/  /' >&2
     echo "unmounted=$mount"; die "several application bundles in $dmg"
   fi
 
-  ditto "${launchable[0]}" "$dst" || { echo "unmounted=$mount"; die "ditto failed for ${launchable[0]}"; }
+  local first
+  first=$(printf '%s\n' "$launchable" | head -1)
+  ditto "$first" "$dst" || { echo "unmounted=$mount"; die "ditto failed for $first"; }
   echo "mount=$mount"
   echo "copied=$dst"
   hdiutil detach "$mount" >/dev/null 2>&1 || true
