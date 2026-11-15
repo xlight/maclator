@@ -62,6 +62,67 @@ static NSString *log_path_for(NSString *base) {
     return [log_directory() stringByAppendingPathComponent:name];
 }
 
+// 日志保留（D14）：每次启动一个新文件，不清理就会无限增长。策略两条：
+//   1. 同一个应用只留最近 kMaxLogsPerApp 个；
+//   2. 整个 logs/ 目录超上限时，从最旧的开始删（含其它应用的日志——目的是“别让磁盘被吃光”）。
+// 必须在**新日志文件创建之后**调用，并且跳过它，避免删到正在写的那个；
+// 任何失败都只是“没清成”，不能阻止启动（与 D14 “写失败不阻止启动”同原则）。
+static const int kMaxLogsPerApp = 5;
+static const unsigned long long kMaxLogDirBytes = 200ull * 1024 * 1024;
+
+static void prune_logs(NSString *base, NSString *skipPath) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = log_directory();
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:NULL];
+    if (names.count == 0) return;
+
+    NSMutableArray<NSDictionary *> *all = [NSMutableArray array];
+    for (NSString *name in names) {
+        if (![name hasSuffix:@".log"]) continue;
+        NSString *full = [dir stringByAppendingPathComponent:name];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:full error:NULL];
+        if (!attrs) continue;
+        [all addObject:@{
+            @"path": full,
+            @"mtime": attrs[NSFileModificationDate] ?: [NSDate date],
+            @"size": attrs[NSFileSize] ?: @(0),
+        }];
+    }
+    if (all.count == 0) return;
+
+    // 1) 按应用裁剪：新的在前，只留前 kMaxLogsPerApp 个。
+    NSString *prefix = [base stringByAppendingString:@"-"];
+    NSMutableArray<NSDictionary *> *mine = [NSMutableArray array];
+    for (NSDictionary *d in all) {
+        NSString *p = d[@"path"];
+        if ([p.lastPathComponent hasPrefix:prefix]) [mine addObject:d];
+    }
+    [mine sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"mtime"] compare:a[@"mtime"]];
+    }];
+    for (NSUInteger i = (NSUInteger)kMaxLogsPerApp; i < mine.count; i++) {
+        NSDictionary *entry = [mine objectAtIndex:i];
+        NSString *p = [entry objectForKey:@"path"];
+        if (skipPath && [p isEqualToString:skipPath]) continue;
+        [fm removeItemAtPath:p error:NULL];
+    }
+
+    // 2) 目录总量兼底。
+    unsigned long long total = 0;
+    for (NSDictionary *d in all) total += [d[@"size"] unsignedLongLongValue];
+    if (total <= kMaxLogDirBytes) return;
+
+    [all sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"mtime"] compare:b[@"mtime"]];   // 最旧的在前
+    }];
+    for (NSDictionary *d in all) {
+        if (total <= kMaxLogDirBytes) break;
+        NSString *p = [d objectForKey:@"path"];
+        if (skipPath && [p isEqualToString:skipPath]) continue;
+        if ([fm removeItemAtPath:p error:NULL]) total -= [[d objectForKey:@"size"] unsignedLongLongValue];
+    }
+}
+
 // 失败必须看得见（D19）。外壳自己不会出现在终端里，所以除了弹窗没有别的办法通知用户。
 static void report_failure(NSString *title, NSString *body) {
     NSApplication *app = [NSApplication sharedApplication];
@@ -128,6 +189,7 @@ int main(int argc, const char *argv[]) {
                                                         error:NULL];
         NSString *logPath = log_path_for(logbase);
         int logfd = open(logPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        prune_logs(logbase, logPath);
 
         // 参数卫生（D20）：访达可能追加 -psn_0_<pid>，不能把它转给 guest。
         NSMutableArray<NSString *> *forwarded = [NSMutableArray array];

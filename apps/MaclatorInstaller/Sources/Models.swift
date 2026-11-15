@@ -27,6 +27,8 @@ struct InstalledApp: Identifiable, Hashable {
     var liveState: AppLiveState = .unknown
     /// 4.2 的预警文案：badge-state 的 detail 原样展示（简短版）。
     var liveDetail: String = ""
+    /// 4.1 的体积文本。在后台判定阶段算一次（目录体积扫描不能放在 viewFor 里，会卡 UI）。
+    var sizeText: String = ""
 
     init?(dict: [String: Any]) {
         guard let bundleID = dict["bundle_id"] as? String,

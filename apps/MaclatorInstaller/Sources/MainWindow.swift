@@ -31,7 +31,6 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     private var pendingKind: InstallCandidate.Kind = .app
     private var pendingSourceURL: URL?
     private var pendingDmgURL: URL?
-    private var pendingMode: InstallPlan.Mode = .moveDefault
     /// 当前安装会话的探测器。它持有解包临时目录，安装结束时回收（.app / .dmg 无临时产物）。
     private var pendingInspector: SourceInspector?
     private let confirmSheet = NSAlert()
@@ -89,7 +88,9 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         // 给一个非零 frame + 宽度跟随，行数为 0 时也不会报错。
         tableView.frame = NSRect(x: 0, y: 0, width: 604, height: 200)
         tableView.autoresizingMask = [.width]
-        tableView.rowHeight = 26
+        tableView.rowHeight = 40   // 要放得下 32pt 图标 + 上下留白；26 会让图标约束与行高冲突而被丢弃
+        // macOS 11+ 的默认样式会加左右内缩，图标会平白空出一截；要全宽就用 .plain。
+        if #available(macOS 11.0, *) { tableView.style = .plain }
         tableView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
         nameCol.title = "已安装应用"
@@ -184,8 +185,11 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
 
     /// 每个 arm64 应用的状态判定与预警（4.2）：badge-state 给出 ready/warning/error。
     /// 这是后台判断，前台只展示结果；角标文件本身的重绘由 badge-refresh 在后台做。
+    /// 体积也在这里算（4.1）：目录扫描不能放在 viewFor 里，那会卡 UI。
     private func assessApps() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
         for i in apps.indices {
+            apps[i].sizeText = Self.sizeText(for: apps[i], home: home)
             guard apps[i].arch == "arm64-only" else { continue }
             guard let rel = apps[i].storePath else { continue }
             let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -198,6 +202,38 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             apps[i].liveState = AppLiveState(raw: s)
             apps[i].liveDetail = f["detail"] ?? ""
         }
+    }
+
+    /// 体积文本：优先取受管存储里的副本，其次取原生安装位置。
+    private static func sizeText(for app: InstalledApp, home: String) -> String {
+        let fm = FileManager.default
+        var url: URL?
+        if let rel = app.storePath {
+            // store_path 是相对 ~/.maclator 的（D12）；兼容可能出现的绝对路径。
+            url = rel.hasPrefix("/")
+                ? URL(fileURLWithPath: rel, isDirectory: true)
+                : URL(fileURLWithPath: home).appendingPathComponent(rel, isDirectory: true)
+        } else if let n = app.nativePath {
+            url = URL(fileURLWithPath: n, isDirectory: true)
+        }
+        guard let u = url, fm.fileExists(atPath: u.path) else { return "" }
+        guard let e = fm.enumerator(at: u, includingPropertiesForKeys: [.fileSizeKey]) else { return "" }
+        var total: UInt64 = 0
+        for case let f as URL in e {
+            total += (try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(UInt64.init) ?? 0
+        }
+        return ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file)
+    }
+
+    /// 列表图标（4.1）：arm64 用外壳里烤好的角标图标；原生用系统图标。
+    /// 不能用 NSWorkspace 取 arm64 原包的图标——那会得到带 `unsupported` 装饰的图标（D5）。
+    private static func icon(for app: InstalledApp) -> NSImage? {
+        if let w = app.wrapperPath {
+            let icns = (w as NSString).appendingPathComponent("Contents/Resources/icon.icns")
+            if let img = NSImage(contentsOfFile: icns) { return img }
+        }
+        if let n = app.nativePath { return NSWorkspace.shared.icon(forFile: n) }
+        return nil
     }
 
     /// 诊断状态栏的三项，走 1.4 的同一套解析（D12：不另写一套）。
@@ -358,26 +394,43 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let cell = NSTableCellView()
-        let label = NSTextField(labelWithString: "")
-        label.translatesAutoresizingMaskIntoConstraints = false
-        cell.addSubview(label)
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 8),
-            label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-        ])
+        // 用普通 NSView 当 cell，不用 NSTableCellView：后者的内部布局（内置 imageView/textField
+        // outlet、样式内缩）会不可预测地挪动子视图位置，实测图标会平白右移几十 pt。
+        let width = max(tableView.bounds.width, 240)
+        let cell = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 40))
+
         if apps.isEmpty {
-            label.stringValue = "还没有安装任何应用"
+            let label = NSTextField(labelWithString: "还没有安装任何应用")
+            label.frame = NSRect(x: 8, y: 0, width: width - 16, height: 40)
+            label.autoresizingMask = [.width]
             label.textColor = .secondaryLabelColor
-        } else {
-            let app = apps[row]
-            let status: String
-            switch app.liveState {
-            case .ready: status = app.badgeState
-            default: status = app.liveState.label(detail: app.liveDetail)
-            }
-            label.stringValue = "\(app.displayName)  \(app.arch)  \(status)"
+            cell.addSubview(label)
+            return cell
         }
+
+        let app = apps[row]
+
+        // 图标 32pt（design《界面与交互》）。
+        let iconView = NSImageView(frame: NSRect(x: 8, y: 4, width: 32, height: 32))
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        if let img = Self.icon(for: app) { iconView.image = img }
+        cell.addSubview(iconView)
+
+        // 状态：优先用当前判定（liveState）；还没判完时不要显示“未知”，改说“判定中…”。
+        let status: String
+        switch app.liveState {
+        case .ready:   status = "就绪"
+        case .warning: status = app.liveDetail.isEmpty ? "软件渲染" : ("软件渲染（" + app.liveDetail + "）")
+        case .error:   status = app.liveDetail.isEmpty ? "无法运行" : ("无法运行（" + app.liveDetail + "）")
+        case .unknown: status = "判定中…"
+        }
+        var parts = [app.displayName, app.arch, status]
+        if !app.sizeText.isEmpty { parts.append(app.sizeText) }
+
+        let label = NSTextField(labelWithString: parts.joined(separator: "   "))
+        label.frame = NSRect(x: 48, y: 0, width: max(width - 56, 40), height: 40)
+        label.lineBreakMode = .byTruncatingTail
+        cell.addSubview(label)
         return cell
     }
 
@@ -397,10 +450,57 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         }
     }
 
+    /// 日志入口（4.3）：展示选中应用最近一次外壳启动的输出。
+    /// 原来只是打开目录（等于让用户自己去翻），不符合 spec“在窗口内展示内容”。
     @objc private func openLogs() {
+        guard let app = selectedInstalledApp else {
+            // 没选中任何应用时，退回打开目录（仍然是个有意义的入口）。
+            let dir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".maclator/logs", isDirectory: true)
+            NSWorkspace.shared.activateFileViewerSelecting([dir])
+            return
+        }
+        guard let log = Self.latestLog(for: app) else {
+            showInlineError("\(app.displayName)：尚无启动记录（日志目录：~/.maclator/logs）")
+            return
+        }
+        let text = (try? String(contentsOf: log, encoding: .utf8))
+            ?? (try? String(contentsOf: log, encoding: .isoLatin1)) ?? "（日志无法解码）"
+
+        let alert = NSAlert()
+        alert.messageText = "\(app.displayName) 的最近一次启动日志"
+        alert.informativeText = log.path
+        alert.addButton(withTitle: "关闭")
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 620, height: 340))
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 620, height: 340))
+        view.isEditable = false
+        view.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        view.string = text
+        scroll.documentView = view
+        alert.accessoryView = scroll
+        alert.runModal()
+    }
+
+    /// 最近一次日志：按文件名里的时间戳排序（名字是 `<base>-<YYYYmmdd-HHMMSS>-<pid>.log`）。
+    /// `base` 不能从外壳文件名推导——它是原包路径的哈希（D24），只能从外壳的 Info.plist 读。
+    /// 不用 mtime 排序：复制/恢复备份会把它打乱。
+    private static func latestLog(for app: InstalledApp) -> URL? {
+        guard let w = app.wrapperPath,
+              let plist = NSDictionary(contentsOfFile:
+                (w as NSString).appendingPathComponent("Contents/Info.plist")),
+              let base = plist["MaclatorLogBase"] as? String, !base.isEmpty
+        else { return nil }
+
         let dir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".maclator/logs", isDirectory: true)
-        NSWorkspace.shared.activateFileViewerSelecting([dir])
+        let files = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil))
+            ?? [])
+            .filter { $0.lastPathComponent.hasPrefix(base + "-") && $0.pathExtension == "log" }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+        return files.first
     }
 
     // MARK: - 列表动作（4.1/4.3/5.1）
@@ -464,6 +564,9 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         alert.informativeText = "将删除：外壳、受管存储中的原应用与状态记录，并注销系统注册。原文件不会被移回原位置。"
         alert.addButton(withTitle: "卸载")
         alert.addButton(withTitle: "取消")
+        // spec L379：二次确认默认焦点必须在“取消”上，回车即删是安全隐患。
+        // NSAlert 默认聚焦第一个按钮，所以把“取消”设成 Return 等价键。
+        alert.buttons.last?.keyEquivalent = "\r"
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         do {
             terminateIfRunning(app)
@@ -553,7 +656,6 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
                 self.pendingCandidates = candidates
                 self.pendingKind = kind
                 self.pendingSourceURL = url
-                self.pendingMode = kind == .dmg ? .copy : .moveDefault
                 self.showConfirmation(candidate: first, kind: kind, arch: arch,
                                       note: multiNote + arch.explanation)
             }
@@ -592,23 +694,43 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         let alert = NSAlert()
         alert.messageText = "确认安装 \(displayName)？"
         var info = "\(arch.rawValue)  ·  \(size)  ·  → \(target)\n\(note)"
-        if kind == .dmg {
+        // 搬运语义按来源分三种（D8）。文案必须与实际行为一致：
+        // 说“移动”而实际没动过用户的文件，比不说更糟。
+        switch kind {
+        case .dmg:
             info += "\n（.dmg 来源只能复制；如需删除原始镜像请在访达里手动删）"
-        } else {
+        case .zip:
+            info += "\n（从 zip 解压后安装到受管存储；原始 zip 会保留在原处）"
+        case .app:
             info += "\n默认移动：原文件将不再留在原处。需要保留原文件请选“复制”。"
         }
         alert.informativeText = info
-        alert.addButton(withTitle: kind == .dmg ? "复制安装" : "移动安装（默认）")
-        if kind != .dmg { alert.addButton(withTitle: "复制安装") }
+        switch kind {
+        case .dmg:
+            alert.addButton(withTitle: "复制安装")
+        case .zip:
+            alert.addButton(withTitle: "安装")
+        case .app:
+            alert.addButton(withTitle: "移动安装（默认）")
+            alert.addButton(withTitle: "复制安装")
+        }
         alert.addButton(withTitle: "取消")
         // Escape 就是取消（spec：确认单上 Return 走主按钮、Escape 取消）。
         // NSAlert 只认按钮的 keyEquivalent，所以要显式挂到最后一个按钮上。
         alert.buttons.last?.keyEquivalent = "\u{1b}"
         let response = alert.runModal()
-        if response == .alertFirstButtonReturn {
-            startInstall(candidate: candidate, kind: kind, copy: kind == .dmg ? true : false)
-        } else if response == .alertSecondButtonReturn, kind != .dmg {
+        switch (kind, response) {
+        case (.dmg, .alertFirstButtonReturn):
             startInstall(candidate: candidate, kind: kind, copy: true)
+        case (.zip, .alertFirstButtonReturn):
+            // .zip 恒为复制（D8），copy 传什么都一样，这里传 true 只是与文案一致。
+            startInstall(candidate: candidate, kind: kind, copy: true)
+        case (.app, .alertFirstButtonReturn):
+            startInstall(candidate: candidate, kind: kind, copy: false)   // 移动
+        case (.app, .alertSecondButtonReturn):
+            startInstall(candidate: candidate, kind: kind, copy: true)    // 复制
+        default:
+            break                                                          // 取消
         }
     }
 
@@ -656,7 +778,10 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
                 }
                 let plan = InstallPlan(
                     candidate: candidate,
-                    dmgPath: kind == .dmg ? (self.pendingSourceURL ?? candidate.bundleURL) : candidate.bundleURL,
+                    // 归档路径：.dmg 用它重新挂载，.zip 用它记 origin（诊断用）。
+                    // 两者都来自用户拖入的那个文件（pendingSourceURL），不能用候选路径：
+                    // .zip 的候选在临时目录里，cleanup 后就没了。
+                    archivePath: (kind == .dmg || kind == .zip) ? self.pendingSourceURL : nil,
                     source: InstallCandidate(appURL: candidate.bundleURL,
                                              sourceDescription: candidate.bundleURL.lastPathComponent,
                                              kind: kind),

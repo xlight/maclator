@@ -18,11 +18,15 @@ struct InstallCandidate {
     /// 来源类型：决定确认单上的默认选项（.dmg 只能复制，D8）
     enum Kind { case app, dmg, zip }
     let kind: Kind
-    /// 这个来源能不能“移动”（.dmg 在只读挂载点上，移动无意义）
+    /// 这个来源能不能“移动”。移动指的是“让**用户给的那个原始文件**从原处消失”：
+    /// - `.app`：可以（`mv` 或复制后删源）。
+    /// - `.dmg`：不可以（挂载点只读）。
+    /// - `.zip`：**不可以**。安装器是先把 zip 解压到临时目录、再拿解压出来的包；
+    ///   对它做“移动”动的只是临时目录，原始 zip 一直都在，用户看不到任何“移动”发生。
     var movable: Bool {
         switch kind {
-        case .app, .zip: return true
-        case .dmg: return false
+        case .app: return true
+        case .dmg, .zip: return false
         }
     }
 }

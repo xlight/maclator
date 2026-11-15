@@ -16,9 +16,10 @@ struct InstallPlan {
 
     /// 用户选中的候选应用（来源识别阶段的产物）
     let candidate: CandidateApp
-    /// 这个来源的 .dmg 路径（kind == .dmg 时用它去 copy-from-dmg；否则为空）
-    let dmgPath: URL
-    /// 来源类型决定默认选项（D8）：.app 默认移动，.dmg 只能复制
+    /// 来源归档的路径（`.dmg` 或 `.zip`）；`.app` 来源为空。
+    /// 只用于“从归档里取包”（`.dmg`）与记录来源位置（`.zip`），不参与 `.app` 的搬运。
+    let archivePath: URL?
+    /// 来源类型决定默认选项（D8）：`.app` 默认移动；`.dmg` / `.zip` 只能复制
     let source: InstallCandidate
     var mode: Mode = .moveDefault
 
@@ -144,12 +145,17 @@ final class InstallRunner {
 
     /// 执行一次安装。progress 收到 0...1 之间的不确定进度（D15）；抛出的错原样展示。
     /// 运行时只解析一次（D17：钉住，各处用同一个）。
-    func install(plan: InstallPlan, arch: ArchKind, identity: InstallerIdentity,
+    func install(plan plan0: InstallPlan, arch: ArchKind, identity: InstallerIdentity,
                  onProgress: @escaping (Double, String) -> Void) throws
     {
         cancelled = false
         onProgress(0.05, "正在解析运行时…")
         let runtime = try resolveRuntime()
+        // 归一化搬运语义：`.zip` 恒为复制（见 effectiveMode），后面所有步骤都用这个结果，
+        // 不再各自判断——否则 state 里会记成 moved 而实际是 copy。
+        let plan = InstallPlan(candidate: plan0.candidate, archivePath: plan0.archivePath,
+                               source: plan0.source, mode: Self.effectiveMode(plan0),
+                               destination: plan0.destination, isNative: plan0.isNative)
 
         onProgress(0.10, "正在准备…")
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -204,6 +210,22 @@ final class InstallRunner {
         return url.path
     }
 
+    /// 实际生效的搬运语义。`.zip` 恒为复制（D8）：对它“移动”动的只是临时解压目录，
+    /// 原始 zip 一直都在，用户在文件系统里看不到任何“移动”发生。
+    private static func effectiveMode(_ plan: InstallPlan) -> InstallPlan.Mode {
+        (plan.source.kind == .zip) ? .copy : plan.mode
+    }
+
+    /// 来源位置（只用于展示与诊断）。
+    /// `.dmg` / `.zip` 记归档文件本身——`.zip` 若记解压出来的临时包，路径随后就被删了，
+    /// 对诊断毫无意义。
+    private static func originPath(_ plan: InstallPlan) -> String {
+        if plan.source.kind == .dmg || plan.source.kind == .zip {
+            return plan.archivePath?.path ?? plan.candidate.bundleURL.path
+        }
+        return plan.candidate.bundleURL.path
+    }
+
     /// 落盘：把来源包放到 `plan.destination`。
     /// - `.dmg` 来源只能从只读挂载点复制（重新 mount 一次，由工具保证卸载，D8）
     /// - 其余来源按用户选的移动/复制语义处理
@@ -214,7 +236,7 @@ final class InstallRunner {
         let tool = self.tool
         if plan.source.kind == .dmg {
             // .dmg 只能从挂载点复制出来，不可移动（D8）。
-            let f = try tool.run("copy-from-dmg", plan.dmgPath.path, dst.path)
+            let f = try tool.run("copy-from-dmg", plan.archivePath?.path ?? plan.candidate.bundleURL.path, dst.path)
             guard f["copied"] != nil else {
                 throw InstallError.failed("从镜像复制失败：\(f)")
             }
@@ -223,7 +245,9 @@ final class InstallRunner {
         if FileManager.default.fileExists(atPath: dst.path) {
             throw InstallError.conflict("目标已存在：\(dst.lastPathComponent)，安装器不会覆盖")
         }
-        switch plan.mode {
+        // .zip 强制复制：对它“移动”动的只是临时解压目录，原始 zip 始终不动（D8）。
+        let mode: InstallPlan.Mode = (plan.source.kind == .zip) ? .copy : plan.mode
+        switch mode {
         case .moveDefault:
             let f = try tool.run("move-app", src.path, dst.path)
             guard f["moved"] != nil else { throw InstallError.failed("移动失败：\(f)") }
@@ -388,8 +412,8 @@ final class InstallRunner {
             "native_path": nativePath as Any,
             "wrapper_path": wrapperPath as Any,
             "source_kind": String(describing: plan.source.kind),
-            "source_mode": plan.mode == .moveDefault ? "moved" : "copied",
-            "origin_path": plan.source.kind == .dmg ? plan.dmgPath.path : plan.candidate.bundleURL.path,
+            "source_mode": Self.effectiveMode(plan) == .moveDefault ? "moved" : "copied",
+            "origin_path": Self.originPath(plan),
             "runtime": runtime,
             "badge_state": badgeState,
             "installed_at": ISO8601DateFormatter().string(from: Date()),

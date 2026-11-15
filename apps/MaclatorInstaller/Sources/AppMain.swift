@@ -13,6 +13,17 @@ struct MaclatorInstallerMain {
         if let i = args.firstIndex(of: "--inspect"), i + 1 < args.count {
             exit(runInspect(path: args[i + 1]))
         }
+        // 无头安装模式：`--install <path> [--copy] [--apps-dir DIR]`。
+        // 存在的意义是让“搬运语义”可以端到端验证——尤其 .zip：
+        // 它恒为复制且原始 zip 不动，这件事只看 UI 文案是看不出来的。
+        // `--apps-dir` 把外壳落点从 /Applications 换到临时目录，供测试隔离。
+        if let i = args.firstIndex(of: "--install"), i + 1 < args.count {
+            let appsDir = args.last(where: { $0.hasPrefix("--apps-dir=") })
+                .map { String($0.dropFirst("--apps-dir=".count)) }
+            exit(runInstall(path: args[i + 1],
+                            copy: args.contains("--copy"),
+                            appsDir: appsDir))
+        }
 
         let app = NSApplication.shared
         let delegate = AppDelegate(tool: .bundled())
@@ -35,6 +46,65 @@ struct MaclatorInstallerMain {
                 print("bundle_id=\(c.identity.bundleID)")
                 print("exe=\(c.exe)")
             }
+            return 0
+        } catch {
+            FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+            return 1
+        }
+    }
+
+    private static func runInstall(path: String, copy: Bool, appsDir: String?) -> Int32 {
+        let tool = InstallerTool.bundled()
+        let inspector = SourceInspector(tool: tool)
+        defer { inspector.cleanup() }
+        let url = URL(fileURLWithPath: path)
+
+        func scriptsDir() -> URL {
+            URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()      // Sources
+                .deletingLastPathComponent()      // MaclatorInstaller
+                .deletingLastPathComponent()      // apps
+                .deletingLastPathComponent()      // repo root
+                .appendingPathComponent("scripts", isDirectory: true)
+        }
+
+        do {
+            let candidates = try inspector.inspect(url: url)
+            guard let c = candidates.first else {
+                FileHandle.standardError.write(Data("error: no candidate\n".utf8)); return 1
+            }
+            let identity = c.identity
+            let rt = try tool.run("runtime")
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            let destination: URL
+            if c.arch == .universal {
+                destination = URL(fileURLWithPath: appsDir ?? "/Applications", isDirectory: true)
+                    .appendingPathComponent("\(identity.wrapperFileName).app", isDirectory: true)
+            } else {
+                destination = home.appendingPathComponent(
+                    ".maclator/apps/\(identity.wrapperFileName).app", isDirectory: true)
+            }
+
+            let runner = appsDir.map { InstallRunner(tool: tool, scriptsDir: scriptsDir(),
+                                                    applicationsDir: URL(fileURLWithPath: $0, isDirectory: true)) }
+                ?? InstallRunner(tool: tool, scriptsDir: scriptsDir())
+
+            let plan = InstallPlan(
+                candidate: c,
+                archivePath: (c.kind == .dmg || c.kind == .zip) ? url : nil,
+                source: InstallCandidate(appURL: c.bundleURL,
+                                         sourceDescription: c.bundleURL.lastPathComponent,
+                                         kind: c.kind),
+                mode: copy ? .copy : .moveDefault,
+                destination: destination,
+                isNative: c.arch != .arm64Only)
+
+            print("install arch=\(c.arch.rawValue) kind=\(c.kind) copy=\(copy)")
+            try runner.install(plan: plan, arch: c.arch, identity: identity) { _, text in
+                print("progress: \(text)")
+            }
+            print("installed wrapper=\(destination.path)")
+            print("runtime_sysroot=\(rt["sysroot"] ?? "")")
             return 0
         } catch {
             FileHandle.standardError.write(Data("error: \(error)\n".utf8))
