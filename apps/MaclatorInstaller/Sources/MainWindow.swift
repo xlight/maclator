@@ -208,6 +208,15 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             }
             apps[i].liveState = AppLiveState(raw: s)
             apps[i].liveDetail = f["detail"] ?? ""
+
+            // 状态与上次渲染的不一致时，让 badge-refresh 重绘外壳图标（design D7）。
+            // 只在漂移时调：badge-refresh 内部会重算一次状态，每次都调就白跂一次 --dry-run。
+            // 先判外壳存在：badge-refresh 对外壳不存在是 die（非 0 退出），不判会刷屏。
+            if let wrapper = apps[i].wrapperPath,
+               FileManager.default.fileExists(atPath: wrapper),
+               apps[i].liveState.rawValue != apps[i].badgeState {
+                _ = try? tool.run("badge-refresh", wrapper)
+            }
         }
     }
 

@@ -4,8 +4,8 @@
 #   scripts/build-installer.sh [--release] [<输出.app 路径>]
 #
 # 默认输出到 ./build/Maclator Installer.app。bundle 里放四样东西：
-# 可执行文件、Info.plist、图标、签名。图标由 scripts/make-installer-icon.sh 现画
-# （安装器自己没有状态可报，所以不带角标——角标只属于被安装应用，见 D5）。
+# 可执行文件、Info.plist、图标、签名。图标由 scripts/make-icon.sh 现画（品牌标记，
+# 几何在 apps/brand-icon/main.m）；安装器自己没有状态可报，所以不带角标。
 #
 # 和外壳一样：本地生成、无 quarantine，ad-hoc 签名后双击即可打开（同 D7 风险条）。
 set -uo pipefail
@@ -43,7 +43,7 @@ cp "$BIN" "$STAGE/Contents/MacOS/Maclator Installer" || die "cannot install the 
 chmod 755 "$STAGE/Contents/MacOS/Maclator Installer"
 
 # 图标：没有它安装器在访达/Dock 上是一片空白。现画一个，不做角标（角标只属于被安装应用）。
-bash "$HERE/scripts/make-installer-icon.sh" "$STAGE/Contents/Resources/AppIcon.icns" \
+bash "$HERE/scripts/make-icon.sh" "$STAGE/Contents/Resources/AppIcon.icns" \
   || die "cannot build the installer icon"
 
 # Info.plist：标准三件（BundleName/PackageType/版本）+ NSPrincipalClass。

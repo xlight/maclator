@@ -1,12 +1,15 @@
-// 图标角标渲染器：把原应用的图标加上一个状态角标，产出一个完整的 .iconset。
+// 图标角标渲染器：把原应用的图标加上状态角标，产出一个完整的 .iconset。
 //
 //   icon-badger <输出.iconset> <状态> [图标源]
 //
 // 状态取自 installer-tool.sh 的 badge-state：ready / warning / error / unknown。
 // 图标源可以是一个 .icns，也可以是一个 .app（走 NSWorkspace 取它的图标）。
 //
-// 为什么每个应用的角标要现做而不是预置几张：每个应用的图标都不一样（design D5）。
-// 角标同时承载“这是走 maclator 的”和“它现在能不能跑”两层信息，所以配色必须区分状态。
+// 角标 = 白环 + 状态色底板 + 白色品牌标记（design D4）。
+// 状态由**底板颜色**承载，标记本身不随状态改变形状——标记只负责说"这是 maclator 的"。
+//
+// 标记的几何来自 apps/brand-icon/main.m，与安装器图标共用同一份定义（design D6）；
+// 两个 .m 一起编译，所以这里没有第二份几何。
 //
 // 尺寸集按社区惯例取 16/32/128/256/512 × {1x,2x}；.iconset 必须同时含 512x512 与
 // 512x512@2x，否则 iconutil 会拒绝，图标在缩放时也会糊。
@@ -14,6 +17,10 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+
+// 来自 apps/brand-icon/main.m
+BOOL brand_icon_full_tier(CGFloat size);
+void brand_icon_draw_mark_in_rect(NSRect rect, BOOL compact);
 
 typedef NS_ENUM(NSInteger, BadgeState) {
     BadgeReady = 0,
@@ -39,59 +46,6 @@ static NSColor *badge_color(BadgeState s) {
     }
 }
 
-// 状态符号画成几何图形而不是文字：16px 下的文字根本看不清，而勾/叹号/X 的形状还能辨认。
-static void draw_glyph(BadgeState s, NSRect r) {
-    [[NSColor whiteColor] set];
-    switch (s) {
-        case BadgeReady: {
-            NSBezierPath *p = [NSBezierPath bezierPath];
-            p.lineWidth = MAX(1.0, r.size.width * 0.16);
-            p.lineCapStyle = NSLineCapStyleRound;
-            p.lineJoinStyle = NSLineJoinStyleRound;
-            [p moveToPoint:NSMakePoint(r.origin.x + r.size.width * 0.24,
-                                       r.origin.y + r.size.height * 0.52)];
-            [p lineToPoint:NSMakePoint(r.origin.x + r.size.width * 0.43,
-                                       r.origin.y + r.size.height * 0.32)];
-            [p lineToPoint:NSMakePoint(r.origin.x + r.size.width * 0.76,
-                                       r.origin.y + r.size.height * 0.70)];
-            [p stroke];
-            break;
-        }
-        case BadgeWarning: {
-            // 感叹号：一根竖条 + 一个点
-            CGFloat w = r.size.width * 0.14;
-            NSRect bar = NSMakeRect(NSMidX(r) - w / 2,
-                                    r.origin.y + r.size.height * 0.38,
-                                    w, r.size.height * 0.34);
-            [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:w / 2 yRadius:w / 2] fill];
-            CGFloat d = w * 1.05;
-            NSRect dot = NSMakeRect(NSMidX(r) - d / 2, r.origin.y + r.size.height * 0.20, d, d);
-            [[NSBezierPath bezierPathWithOvalInRect:dot] fill];
-            break;
-        }
-        case BadgeError: {
-            NSBezierPath *p = [NSBezierPath bezierPath];
-            p.lineWidth = MAX(1.0, r.size.width * 0.16);
-            p.lineCapStyle = NSLineCapStyleRound;
-            CGFloat a = 0.28, b = 0.72;
-            [p moveToPoint:NSMakePoint(r.origin.x + r.size.width * a, r.origin.y + r.size.height * a)];
-            [p lineToPoint:NSMakePoint(r.origin.x + r.size.width * b, r.origin.y + r.size.height * b)];
-            [p moveToPoint:NSMakePoint(r.origin.x + r.size.width * b, r.origin.y + r.size.height * a)];
-            [p lineToPoint:NSMakePoint(r.origin.x + r.size.width * a, r.origin.y + r.size.height * b)];
-            [p stroke];
-            break;
-        }
-        default: {
-            // 无法判定：一根横杠，表示“不知道”，不要暗示任何结论
-            CGFloat h = r.size.height * 0.14;
-            NSRect bar = NSMakeRect(r.origin.x + r.size.width * 0.28, NSMidY(r) - h / 2,
-                                    r.size.width * 0.44, h);
-            [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:h / 2 yRadius:h / 2] fill];
-            break;
-        }
-    }
-}
-
 static NSImage *source_icon(NSString *src) {
     if (src.length == 0) return nil;
     NSString *ext = src.pathExtension.lowercaseString;
@@ -110,9 +64,9 @@ static BOOL write_png(NSImage *image, NSString *path, size_t px) {
                    bitsPerSample:8
                  samplesPerPixel:4
                         hasAlpha:YES
-                        isPlanar:NO
-                  colorSpaceName:NSDeviceRGBColorSpace
-                     bytesPerRow:0
+                      isPlanar:NO
+                colorSpaceName:NSDeviceRGBColorSpace
+                   bytesPerRow:0
                     bitsPerPixel:0];
     if (!rep) return NO;
 
@@ -135,6 +89,29 @@ static BOOL write_png(NSImage *image, NSString *path, size_t px) {
     return data != nil && [data writeToFile:path atomically:YES];
 }
 
+// 角标：白环 -> 状态色底板 -> 白色标记。d 是角标边长。
+static void draw_badge(NSRect dot, CGFloat px, BadgeState state) {
+    CGFloat d = dot.size.width;
+    CGFloat radius = d * 0.225;
+
+    // 白环：让角标在浅色/深色图标上都分得开。
+    CGFloat ringWidth = MAX(0.5, px * 0.012);
+    NSRect ring = NSInsetRect(dot, -ringWidth, -ringWidth);
+    [[NSColor whiteColor] set];
+    [[NSBezierPath bezierPathWithRoundedRect:ring
+                                     xRadius:radius + ringWidth
+                                     yRadius:radius + ringWidth] fill];
+
+    // 底板承载状态。
+    [badge_color(state) set];
+    [[NSBezierPath bezierPathWithRoundedRect:dot
+                                     xRadius:radius
+                                     yRadius:radius] fill];
+
+    // 标记：几何来自 brand-icon，档位按角标自身的渲染尺寸判断。
+    brand_icon_draw_mark_in_rect(dot, !brand_icon_full_tier(d));
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc < 3) {
@@ -148,7 +125,6 @@ int main(int argc, const char *argv[]) {
         NSImage *base = source_icon(src);
         if (!base) {
             // 拿不到原图标也得有个能看的图标，否则外壳在访达里是一片空白。
-            // 用通用应用图标；iconForContentType: 是 macOS 12+ 的接口，旧的已废弃。
             if (@available(macOS 11.0, *)) {
                 base = [[NSWorkspace sharedWorkspace]
                           iconForContentType:[UTType typeWithIdentifier:@"public.application"]];
@@ -189,17 +165,7 @@ int main(int argc, const char *argv[]) {
                 CGFloat d = px * 0.42;
                 CGFloat margin = px * 0.02;
                 NSRect dot = NSMakeRect(px - d - margin, margin, d, d);
-
-                // 一圈白边让角标在深色/浅色图标上都分得开。
-                CGFloat ringWidth = MAX(0.5, px * 0.012);
-                NSRect ring = NSInsetRect(dot, -ringWidth, -ringWidth);
-                [[NSColor whiteColor] set];
-                [[NSBezierPath bezierPathWithOvalInRect:ring] fill];
-
-                [badge_color(state) set];
-                [[NSBezierPath bezierPathWithOvalInRect:dot] fill];
-
-                draw_glyph(state, NSInsetRect(dot, d * 0.20, d * 0.20));
+                draw_badge(dot, px, state);
 
                 [canvas unlockFocus];
 

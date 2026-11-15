@@ -966,6 +966,15 @@ def suite_badge_refresh(root, home, arm_bin):
           "changed=yes state=ready", (out, r.stderr[-160:]))
     check("the repainted icon actually differs", icon.read_bytes() != before,
           "bytes changed", (len(before), len(icon.read_bytes())))
+
+    # 改包内容必须重签，否则 CodeResources 封印对不上（design D7）。
+    cs = subprocess.run(["codesign", "--verify", "--verbose=2", str(wrap)],
+                        capture_output=True, text=True)
+    check("badge-refresh re-signs the wrapper", cs.returncode == 0, 0,
+          (cs.returncode, cs.stderr[-200:]))
+    # 换完图标要刷 LaunchServices，否则 Finder/Dock 可能继续显示旧的。
+    check("badge-refresh refreshes LaunchServices", "registered=" in r.stdout, True,
+          r.stdout[-200:])
     r = st("state-get", "com.refresh")
     check("badge-refresh writes the new state back",
           json.loads(r.stdout).get("badge_state") == "ready", "ready",

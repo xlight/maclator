@@ -929,7 +929,20 @@ cmd_badge_refresh() {
     fi
   fi
 
-  printf 'changed=yes\nstate=%s\nprevious=%s\nicon_source=%s\n' "$current" "${recorded:-none}" "$src"
+  # 改包内容必须重签，否则 CodeResources 封印对不上，系统可能拒绝启动。
+  # 失败语义：图标**已经换掉了**，不能报 changed=no——那会把「签名坏了」说成「什么都没发生」。
+  local resign_detail=""
+  if ! codesign -f -s - "$wrapper" >/dev/null 2>&1; then
+    resign_detail="could not re-sign the wrapper"
+  fi
+
+  # 换完图标要刷 LaunchServices，否则 Finder/Dock 可能继续显示旧的。
+  # 正常输出 registered=<path>，让调用方（安装器）能看到刷没刷成功。
+  cmd_register "$wrapper" || true
+
+  printf 'changed=yes\nstate=%s\nprevious=%s\n' "$current" "${recorded:-none}"
+  [ -n "$resign_detail" ] && printf 'detail=%s\n' "$resign_detail"
+  printf 'icon_source=%s\n' "$src"
 }
 
 # --- 复制 / 移动 ------------------------------------------------------------
