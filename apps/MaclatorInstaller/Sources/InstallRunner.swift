@@ -42,9 +42,10 @@ enum InstallConflict: CustomStringConvertible {
     var description: String {
         switch self {
         case .foreignWrapper(let p):
-            return "/Applications 下已有 \(p.lastPathComponent)，但它不是本安装器创建的。请先手动处理（改名或删除），安装器不会覆盖别人的条目。"
+            return "/Applications 下已有 \(p.path)，但它不是本安装器创建的。请先手动处理（改名或删除），安装器不会覆盖别人的条目。"
         case .storedCopyExists(let p):
-            return "受管存储里已有 \(p.lastPathComponent)，请先处理它（或先卸载对应应用），安装器不会静默覆盖。"
+            return "受管存储里已有一个没有记录的应用：\(p.path)。安装器不会覆盖它。"
+                + "要重新安装，请先在已安装列表里移除它，或手动删除该目录。"
         case .ownRecordCollision(let id):
             return "已安装列表里有另一个应用（\(id)）占了同一个外壳名。请先给它换名或卸载，再继续。"
         }
@@ -75,21 +76,45 @@ final class InstallRunner {
     /// 注意：同一 bundle id 已存在**不是冲突**，是重装（D30），由 install() 走替换流程。
     /// 所以这里不再提前返回，而是继续检查外壳路径——否则显示名变了时，
     /// 新的外壳路径会被漏检（可能正好撞上别人的条目）。
-    func checkConflicts(bundleID: String, displayName: String, wrapperName: String) throws -> InstallConflict? {
-        // 1. 查本安装器的其它记录是否占了同一个外壳路径（自己的那条不算）
+    func checkConflicts(bundleID: String, displayName: String, wrapperName: String,
+                        usesStoreCopy: Bool) throws -> InstallConflict?
+    {
+        // 一次读全部记录，两条检查共用（design D2）。
+        var entries: [[String: Any]] = []
         let idsOut = try tool.runText("state-list")
         for line in idsOut.components(separatedBy: "\n") {
             let id = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !id.isEmpty, id != bundleID else { continue }
-            let raw = try tool.runText("state-get", id)
-            if let data = raw.data(using: .utf8),
-               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let wp = dict["wrapper_path"] as? String,
-               (wp as NSString).lastPathComponent == wrapperName + ".app"
-            {
-                return .ownRecordCollision(bundleID: id)
+            guard !id.isEmpty else { continue }
+            guard let raw = try? tool.runText("state-get", id),
+                  let data = raw.data(using: .utf8),
+                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { continue }
+            entries.append(dict)
+        }
+
+        // 1. 别的记录是否占了同一个外壳路径（自己的那条不算）。
+        for dict in entries {
+            guard let id = dict["bundle_id"] as? String, id != bundleID else { continue }
+            guard let wp = dict["wrapper_path"] as? String,
+                  (wp as NSString).lastPathComponent == wrapperName + ".app"
+            else { continue }
+            return .ownRecordCollision(bundleID: id)
+        }
+
+        // 2. 受管存储里已有同名包、且没有任何记录认领它（design D2）。
+        //    **不排除本 bundle 自己那条**——重装时那份副本就是它自己的。
+        if usesStoreCopy {
+            let storeURL = InstallerHome.appsDir
+                .appendingPathComponent("\(wrapperName).app", isDirectory: true)
+            let claimed = entries.contains { dict in
+                guard let rel = dict["store_path"] as? String, !rel.isEmpty else { return false }
+                return Self.resolveStorePath(rel).path == storeURL.path
+            }
+            if !claimed, FileManager.default.fileExists(atPath: storeURL.path) {
+                return .storedCopyExists(path: storeURL)
             }
         }
+
         // 3. /Applications 下已有同名但不是本安装器创建的 → 停下
         let wrapperURL = applicationsDir.appendingPathComponent("\(wrapperName).app", isDirectory: true)
         if FileManager.default.fileExists(atPath: wrapperURL.path) {
@@ -101,13 +126,32 @@ final class InstallRunner {
             {
                 // 同是外壳：它属于某个已安装条目吗？属于 → 正常覆盖路径（卸载流程会管）；
                 // 不属于任何条目 → 视同外来。
-                owned = (try? isKnownWrapper(bundleID: bid)) ?? false
+                owned = entries.contains { ($0["bundle_id"] as? String) == bid }
             } else {
                 owned = false
             }
             if !owned { return .foreignWrapper(path: wrapperURL) }
         }
         return nil
+    }
+
+    /// 把状态文件里的路径还原成绝对路径，并校验它仍在 `root` 内（design D11）。
+    /// 越界返回 nil——调用方拒绝使用并报出来，不静默忽略。
+    /// 校验在符号链接解析**之后**做。
+    static func safeResolve(_ path: String, root: URL) -> URL? {
+        let resolved = path.hasPrefix("/")
+            ? URL(fileURLWithPath: path, isDirectory: true)
+            : root.appendingPathComponent(path, isDirectory: true)
+        let rootPath = root.standardizedFileURL.resolvingSymlinksInPath().path
+        let target = resolved.standardizedFileURL.resolvingSymlinksInPath().path
+        if target == rootPath || target.hasPrefix(rootPath + "/") { return resolved }
+        return nil
+    }
+
+    /// 把相对 `~/.maclator` 的 store_path 还原成绝对路径（design D11 的路径校验在调用方做）。
+    static func resolveStorePath(_ rel: String) -> URL {
+        if rel.hasPrefix("/") { return URL(fileURLWithPath: rel, isDirectory: true) }
+        return InstallerHome.maclatorDir.appendingPathComponent(rel, isDirectory: true)
     }
 
     private func isKnownWrapper(bundleID: String) throws -> Bool {
@@ -148,6 +192,16 @@ final class InstallRunner {
                                source: plan0.source, mode: Self.effectiveMode(plan0),
                                destination: plan0.destination, isNative: plan0.isNative)
 
+        // 冲突检测先行（3.6 / design D9）：放在这里而不是 UI 层，
+        // 这样无头 `--install` 以及将来任何非图形入口都会执行同一套检查。
+        if let conflict = try checkConflicts(bundleID: identity.bundleID,
+                                             displayName: identity.displayName,
+                                             wrapperName: identity.wrapperFileName,
+                                             usesStoreCopy: !plan.isNative)
+        {
+            throw InstallError.conflict(conflict.description)
+        }
+
         onProgress(0.10, "正在准备…")
         let storeApps = InstallerHome.appsDir
         try FileManager.default.createDirectory(at: storeApps, withIntermediateDirectories: true)
@@ -169,12 +223,25 @@ final class InstallRunner {
         }
 
         if plan.isNative {
+            // /Applications 是 root:admin drwxrwxr-x，非管理员写不进去（design Risks）。
+            // 提前说清楚，而不是让 mv 在暂存之后才抛 EACCES。
+            if !FileManager.default.isWritableFile(atPath: applicationsDir.path) {
+                throw InstallError.failed("没有 /Applications 的写权限：原生安装需要管理员权限。"
+                                          + "可以改用拖入 .app（走受管存储），或以管理员身份运行安装器。")
+            }
             if oldEntry != nil {
                 if let n = oldEntry?["native_path"] as? String {
                     _ = try? tool.run("unregister", n)
                     try? FileManager.default.removeItem(atPath: n)
                 }
             }
+            // 写前记录：/Applications 的落盘在跨卷时不是原子的（design D8），所以**先写意图再落盘**。
+            // 落盘失败时条目仍在、路径不存在 → 判为"应用缺失、可移除"，
+            // 而不是在 /Applications 下留一个没有记录的包。
+            try recordState(bundleID: identity.bundleID, plan: plan, storePath: nil,
+                            wrapperPath: nil, nativePath: plan.destination.path, arch: arch,
+                            runtime: ["sysroot": runtime.sysroot, "dyld": runtime.dyld], badgeState: "ready")
+
             // 落到 plan.destination（/Applications/<name>.app）——上面已把旧的同名包清掉。
             onProgress(0.15, "正在搬运应用包…")
             let nativeURL = try landSource(plan: plan, at: plan.destination)
@@ -192,6 +259,20 @@ final class InstallRunner {
 
         onProgress(0.15, "正在搬运应用包…")
         let storeURL = try landSource(plan: plan, at: plan.destination)
+
+        // 写前记录（design D8）：落盘成功后立即写一条最小记录（wrapper_path 为空），
+        // 后面任何一步失败都还能恢复成"外壳缺失、可重建"，而不是变成孤儿。
+        // 写记录本身失败时把刚落的副本删掉——此时没有任何东西引用它（任务 2.2b）。
+        do {
+            try recordState(bundleID: identity.bundleID, plan: plan,
+                            storePath: relativeToHome(storeURL), wrapperPath: nil,
+                            nativePath: nil, arch: arch,
+                            runtime: ["sysroot": runtime.sysroot, "dyld": runtime.dyld],
+                            badgeState: "unknown")
+        } catch {
+            try? FileManager.default.removeItem(at: storeURL)
+            throw error
+        }
 
         // 走到这里一定是 arm64-only：universal 在上面已提前返回。
         // 状态先判，图标再画，最后才拼外壳：build-wrapper 会 ad-hoc 签名，
@@ -336,10 +417,9 @@ final class InstallRunner {
         // 1. 旧受管副本让位（同卷 rename，原子）。
         //    注意要比**旧记录的 store_path**：显示名变了时新路径与旧路径不同，
         //    只删 finalStore 会把旧副本留在存储里占空间（还让“卸载”漏删）。
-        let oldStore = (old["store_path"] as? String).flatMap { rel -> URL? in
-            if rel.hasPrefix("/") { return URL(fileURLWithPath: rel) }
-            return URL(fileURLWithPath: InstallerHome.maclatorDir.path)
-                .appendingPathComponent(rel, isDirectory: true)
+        // 路径校验（design D11）：越界就不删，宁可留一份垃圾也不能删到受管存储外面。
+        let oldStore = (old["store_path"] as? String).flatMap {
+            Self.safeResolve($0, root: InstallerHome.maclatorDir)
         }
         if let os = oldStore, os.path != finalStore.path, fm.fileExists(atPath: os.path) {
             try? fm.removeItem(at: os)
@@ -483,26 +563,36 @@ final class InstallRunner {
     private func landSource(plan: InstallPlan, at dst: URL) throws -> URL {
         let src = plan.candidate.bundleURL
         let tool = self.tool
+
+        // 目标检查先行：任何来源（含 .dmg）都走同一条友好报错。
+        // 以前这个检查写在 .dmg 分支之后，而 .dmg 分支提前 return，所以 .dmg 来源永远走不到，
+        // 用户看到的是工具的原始报错（design D4）。
+        if FileManager.default.fileExists(atPath: dst.path) {
+            throw InstallError.conflict("目标已存在：\(dst.lastPathComponent)，安装器不会覆盖")
+        }
+
+        // 暂存目录放在受管存储下：与最终路径同卷时 mv 是 rename（原子的）；
+        // 不同卷时退化成拷贝+删除，由写前记录兜底（design D6/D8）。
+        let staging = InstallerHome.appsDir.path
+
         if plan.source.kind == .dmg {
-            // .dmg 只能从挂载点复制出来，不可移动（D8）。
-            let f = try tool.run("copy-from-dmg", plan.archivePath?.path ?? src.path, dst.path)
+            let f = try tool.run("copy-from-dmg", plan.archivePath?.path ?? src.path,
+                                 dst.path, "--staging-dir=\(staging)")
             guard f["copied"] != nil else {
                 throw InstallError.failed("从镜像复制失败：\(f)")
             }
             return dst
         }
-        if FileManager.default.fileExists(atPath: dst.path) {
-            throw InstallError.conflict("目标已存在：\(dst.lastPathComponent)，安装器不会覆盖")
-        }
+
         // .zip 强制复制：对它“移动”动的只是临时解压目录，原始 zip 始终不动（D8）。
         let mode: InstallPlan.Mode = (plan.source.kind == .zip) ? .copy : plan.mode
         switch mode {
         case .moveDefault:
-            let f = try tool.run("move-app", src.path, dst.path)
+            let f = try tool.run("move-app", src.path, dst.path, "--staging-dir=\(staging)")
             guard f["moved"] != nil else { throw InstallError.failed("移动失败：\(f)") }
             return dst
         case .copy:
-            let f = try tool.run("copy-app", src.path, dst.path)
+            let f = try tool.run("copy-app", src.path, dst.path, "--staging-dir=\(staging)")
             guard f["copied"] != nil else { throw InstallError.failed("复制失败：\(f)") }
             return dst
         }

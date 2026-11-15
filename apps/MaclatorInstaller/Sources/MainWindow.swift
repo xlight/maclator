@@ -10,12 +10,16 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
 {
     private let tool: InstallerTool
     private var apps: [InstalledApp] = []
+    /// 受管存储里"有包但没有记录"的条目（design D10）。不是 InstalledApp，单独一类行。
+    private var orphans: [OrphanBundle] = []
     private var runtime = RuntimeStatus()
     private var installing = false
 
     private let dropView = DropView()
     private let singleLine = NSTextField(labelWithString: "")
     private let tableView = NSTableView()
+    /// 外壳与原生应用的安装根目录（与 InstallRunner 的默认值一致）。
+    private let applicationsDir = URL(fileURLWithPath: "/Applications", isDirectory: true)
     private let runButton = NSButton(title: "运行", target: nil, action: nil)
     private let revealButton = NSButton(title: "定位", target: nil, action: nil)
     private let uninstallButton = NSButton(title: "卸载", target: nil, action: nil)
@@ -222,7 +226,6 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
 
     /// 体积文本：优先取受管存储里的副本，其次取原生安装位置。
     private static func sizeText(for app: InstalledApp, maclatorHome: String) -> String {
-        let fm = FileManager.default
         var url: URL?
         if let rel = app.storePath {
             // store_path 是相对 ~/.maclator 的（D12）；兼容可能出现的绝对路径。
@@ -232,7 +235,15 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         } else if let n = app.nativePath {
             url = URL(fileURLWithPath: n, isDirectory: true)
         }
-        guard let u = url, fm.fileExists(atPath: u.path) else { return "" }
+        guard let u = url else { return "" }
+        return sizeText(forPath: u.path)
+    }
+
+    /// 按路径算目录体积（孤儿行也用它，design D10）。
+    private static func sizeText(forPath path: String) -> String {
+        let fm = FileManager.default
+        let u = URL(fileURLWithPath: path, isDirectory: true)
+        guard fm.fileExists(atPath: u.path) else { return "" }
         guard let e = fm.enumerator(at: u, includingPropertiesForKeys: [.fileSizeKey]) else { return "" }
         var total: UInt64 = 0
         for case let f as URL in e {
@@ -303,7 +314,60 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         } catch {
             apps = []
         }
+        reconcileStore()
         reloadTable()
+    }
+
+    /// 扫受管存储（design D7/D10）：
+    /// - 跳过**所有以 "." 开头的条目**（`.DS_Store`、`.staging-*`、重装用的 `.new-*.app`）；
+    /// - `.staging-*` 修改时间超过 24 小时的回收掉（未超过的视为"另一个安装正在进行"）；
+    /// - 剩下的 `*.app` 若没有任何记录的 `store_path` 指向它 → 孤儿。
+    /// 这条扫描同时服务"暂存回收"与"孤儿检测"，共用一次目录遍历（design D7）。
+    private func reconcileStore() {
+        let fm = FileManager.default
+        let store = InstallerHome.appsDir
+        let maclatorHome = InstallerHome.maclatorDir.path
+
+        // 被记录认领的受管副本：注意**不排除本 bundle 自己那条**（design D2 的陷阱）。
+        var claimed = Set<String>()
+        for app in apps {
+            guard let rel = app.storePath else { continue }
+            claimed.insert(Self.resolve(rel, maclatorHome: maclatorHome))
+        }
+
+        guard let entries = try? fm.contentsOfDirectory(
+            at: store,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            options: [])
+        else {
+            orphans = []
+            return
+        }
+
+        let cutoff = Date(timeIntervalSinceNow: -24 * 60 * 60)
+        var found: [OrphanBundle] = []
+        for url in entries {
+            let name = url.lastPathComponent
+            if name.hasPrefix(".") {
+                if name.hasPrefix(".staging-"),
+                   let m = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                   m < cutoff
+                {
+                    try? fm.removeItem(at: url)
+                }
+                continue
+            }
+            guard name.hasSuffix(".app") else { continue }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            if claimed.contains(url.path) { continue }
+            found.append(OrphanBundle(path: url.path,
+                                      displayName: (name as NSString).deletingPathExtension,
+                                      sizeText: Self.sizeText(forPath: url.path)))
+        }
+        orphans = found.sorted {
+            $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+        }
     }
 
     /// 只读模式：state 文件不可读时，列表可见但修改类动作全置灰，顶部一条持续提示。
@@ -423,8 +487,35 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         fitTableHeight()
     }
 
+    /// 列表行（design D10）：记录行 / 孤儿行 / 空态行。
+    /// 孤儿不是 InstalledApp，塞不进 [InstalledApp]，所以用行枚举拼。
+    private enum Row {
+        case record(Int)
+        case orphan(Int)
+        case empty
+    }
+
+    private func row(at i: Int) -> Row {
+        if i < apps.count { return .record(i) }
+        let j = i - apps.count
+        if j < orphans.count { return .orphan(j) }
+        return .empty
+    }
+
+    private var selectedRowKind: Row? {
+        let r = tableView.selectedRow
+        guard r >= 0 else { return nil }
+        return row(at: r)
+    }
+
+    private var selectedOrphan: OrphanBundle? {
+        guard case let .orphan(i) = selectedRowKind, i < orphans.count else { return nil }
+        return orphans[i]
+    }
+
     func numberOfRows(in tableView: NSTableView) -> Int {
-        max(apps.count, 1)
+        let n = apps.count + orphans.count
+        return n == 0 ? 1 : n
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -433,24 +524,48 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         let width = max(tableView.bounds.width, 240)
         let cell = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 40))
 
-        if apps.isEmpty {
+        switch self.row(at: row) {
+        case .empty:
             let label = NSTextField(labelWithString: "还没有安装任何应用")
             label.frame = NSRect(x: 8, y: 0, width: width - 16, height: 40)
             label.autoresizingMask = [.width]
             label.textColor = .secondaryLabelColor
             cell.addSubview(label)
             return cell
+
+        case let .orphan(i):
+            // 未记录的包：有文件、没记录。状态列明说，动作只给"移除"。
+            guard i < orphans.count else { return cell }
+            let orphan = orphans[i]
+            let iconView = NSImageView(frame: NSRect(x: 8, y: 4, width: 32, height: 32))
+            iconView.imageScaling = .scaleProportionallyUpOrDown
+            iconView.image = NSWorkspace.shared.icon(forFile: orphan.path)
+            cell.addSubview(iconView)
+
+            var parts = [orphan.displayName, "未记录"]
+            if !orphan.sizeText.isEmpty { parts.append(orphan.sizeText) }
+            let label = NSTextField(labelWithString: parts.joined(separator: "   "))
+            label.frame = NSRect(x: 48, y: 0, width: max(width - 56, 40), height: 40)
+            label.lineBreakMode = .byTruncatingTail
+            label.textColor = .secondaryLabelColor
+            cell.addSubview(label)
+            return cell
+
+        case let .record(index):
+            guard index < apps.count else { return cell }
+            return Self.renderedRecord(cell, app: apps[index], width: width)
         }
+    }
 
-        let app = apps[row]
-
+    /// 一条已安装记录的渲染（从 viewFor 里抽出来，行类型分派后复用）。
+    private static func renderedRecord(_ cell: NSView, app: InstalledApp, width: CGFloat) -> NSView {
         // 图标 32pt（design《界面与交互》）。
         let iconView = NSImageView(frame: NSRect(x: 8, y: 4, width: 32, height: 32))
         iconView.imageScaling = .scaleProportionallyUpOrDown
-        if let img = Self.icon(for: app) { iconView.image = img }
+        if let img = icon(for: app) { iconView.image = img }
         cell.addSubview(iconView)
 
-        // 状态：优先用当前判定（liveState）；还没判完时不要显示“未知”，改说“判定中…”。
+        // 状态：优先用当前判定（liveState）；还没判完时不要显示"未知"，改说"判定中…"。
         let status: String
         switch app.liveState {
         case .ready:   status = "就绪"
@@ -460,7 +575,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         }
         var parts = [app.displayName, app.arch, status]
         if !app.sizeText.isEmpty { parts.append(app.sizeText) }
-        // D28 对账结果优先显示：磁盘上没了就是没了，不能继续显示成“就绪”。
+        // D28 对账结果优先显示：磁盘上没了就是没了，不能继续显示成"就绪"。
         if app.missing != .none { parts.append("⚠ " + app.missing.label) }
 
         let label = NSTextField(labelWithString: parts.joined(separator: "   "))
@@ -475,16 +590,37 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     /// 选中变化：动作按钮要跟着变（之前一直全亮，选中空行也能点“卸载”）。
     /// “重建外壳”只在“原包还在、只丢了外壳”时才出现（D28）。
     func tableViewSelectionDidChange(_ notification: Notification) {
-        let has = selectedInstalledApp != nil
-        runButton.isEnabled = has
-        revealButton.isEnabled = has
-        uninstallButton.isEnabled = has
-        let canRebuild = (selectedInstalledApp?.missing.canRebuild ?? false) && !readOnly
-        rebuildButton.isHidden = !canRebuild
-        rebuildButton.isEnabled = canRebuild
-        let drifted = (selectedInstalledApp?.runtimeDrifted ?? false) && !readOnly
-        updateRuntimeButton.isHidden = !drifted
-        updateRuntimeButton.isEnabled = drifted
+        guard let kind = selectedRowKind else { return resetActionButtons() }
+        switch kind {
+        case .record:
+            let has = selectedInstalledApp != nil
+            runButton.isEnabled = has
+            revealButton.isEnabled = has
+            uninstallButton.isEnabled = has
+            let canRebuild = (selectedInstalledApp?.missing.canRebuild ?? false) && !readOnly
+            rebuildButton.isHidden = !canRebuild
+            rebuildButton.isEnabled = canRebuild
+            let drifted = (selectedInstalledApp?.runtimeDrifted ?? false) && !readOnly
+            updateRuntimeButton.isHidden = !drifted
+            updateRuntimeButton.isEnabled = drifted
+        case .orphan:
+            // 孤儿没有可启动的入口，只能移除。
+            runButton.isEnabled = false
+            revealButton.isEnabled = false
+            uninstallButton.isEnabled = !readOnly
+            rebuildButton.isHidden = true
+            updateRuntimeButton.isHidden = true
+        case .empty:
+            resetActionButtons()
+        }
+    }
+
+    private func resetActionButtons() {
+        runButton.isEnabled = false
+        revealButton.isEnabled = false
+        uninstallButton.isEnabled = false
+        rebuildButton.isHidden = true
+        updateRuntimeButton.isHidden = true
     }
     @objc private func chooseFile() {
         let panel = NSOpenPanel()
@@ -690,6 +826,31 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
 
     /// 卸载：移除外壳、受管存储中的原包、注销 LS 注册、清理 state（5.1）。不移回原位置。
     @objc private func uninstallSelected() {
+        // 孤儿行：没有记录，不能走 state-del，只删受管存储里那一份（design D3/D10）。
+        if let orphan = selectedOrphan {
+            let alert = NSAlert()
+            alert.messageText = "确定移除 \(orphan.displayName)？"
+            alert.informativeText = "这个包不在安装记录里，安装器不会自动清理它。移除只删除受管存储里的这一份：不修改状态文件，也不触碰 /Applications 下的任何条目。"
+            alert.addButton(withTitle: "移除")
+            alert.addButton(withTitle: "取消")
+            // 二次确认默认焦点在"取消"上，回车即删是安全隐患。
+            alert.buttons.last?.keyEquivalent = "\r"
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            do {
+                guard let u = InstallRunner.safeResolve(orphan.path, root: InstallerHome.maclatorDir) else {
+                    showInlineError("这个包的路径不在 ~/.maclator 内，已拒绝移除：\(orphan.path)")
+                    return
+                }
+                try FileManager.default.removeItem(atPath: u.path)
+                reloadApps()
+                reloadTable()
+                singleLine.stringValue = "已移除 \(orphan.displayName)"
+            } catch {
+                showInlineError("移除失败：\(error)")
+            }
+            return
+        }
+
         guard let app = selectedInstalledApp else { singleLine.stringValue = "请先在列表里选中一个应用"; return }
         let alert = NSAlert()
         alert.messageText = "确定卸载 \(app.displayName)？"
@@ -702,18 +863,29 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         do {
             terminateIfRunning(app)
+            // 路径校验（design D11）：状态文件里的路径越界就拒绝删除。
             if let w = app.wrapperPath {
                 _ = try? tool.run("unregister", w)
-                try? FileManager.default.removeItem(atPath: w)
+                if let u = InstallRunner.safeResolve(w, root: applicationsDir) {
+                    try? FileManager.default.removeItem(atPath: u.path)
+                } else {
+                    showInlineError("外壳路径不在 /Applications 内，已拒绝删除：\(w)")
+                }
             }
-            if let s = app.storePath {
-                let full = (InstallerHome.maclatorDir.path as NSString)
-                    .appendingPathComponent(s)
-                try? FileManager.default.removeItem(atPath: full)
+            if let rel = app.storePath {
+                if let u = InstallRunner.safeResolve(rel, root: InstallerHome.maclatorDir) {
+                    try? FileManager.default.removeItem(atPath: u.path)
+                } else {
+                    showInlineError("受管副本路径不在 ~/.maclator 内，已拒绝删除：\(rel)")
+                }
             }
             if let n = app.nativePath {
                 _ = try? tool.run("unregister", n)
-                try? FileManager.default.removeItem(atPath: n)
+                if let u = InstallRunner.safeResolve(n, root: applicationsDir) {
+                    try? FileManager.default.removeItem(atPath: u.path)
+                } else {
+                    showInlineError("应用路径不在 /Applications 内，已拒绝删除：\(n)")
+                }
             }
             _ = try? tool.run("state-del", app.bundleID)
             reloadApps()
@@ -899,7 +1071,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         if arch == .intelOnly { return }
         installing = true
         progress.startAnimation(nil)
-        singleLine.stringValue = "正在安装 \(candidate.bundleURL.lastPathComponent)…（可随时取消）"
+        singleLine.stringValue = "正在安装 \(candidate.bundleURL.lastPathComponent)…"
 
         let identity = candidate.identity
 
@@ -908,13 +1080,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             do {
-                if let conflict = try runner.checkConflicts(
-                    bundleID: identity.bundleID,
-                    displayName: identity.displayName,
-                    wrapperName: identity.wrapperFileName)
-                {
-                    throw InstallError.conflict(conflict.description)
-                }
+                // 冲突检测已下沉到 InstallRunner.install()（design D9），这里不再重复。
                 let plan = InstallPlan(
                     candidate: candidate,
                     // 归档路径：.dmg 用它重新挂载，.zip 用它记 origin（诊断用）。

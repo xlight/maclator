@@ -108,6 +108,15 @@ struct InstalledApp: Identifiable, Hashable {
     var canLaunch: Bool { !isNative || wrapperPath != nil }
 }
 
+/// 受管存储里"有包但没有记录"的条目（design D10）。
+/// 它不是 InstalledApp（没有 bundle_id、没有记录），所以单独一类，不能塞进 [InstalledApp]。
+struct OrphanBundle: Identifiable, Hashable {
+    var id: String { path }
+    let path: String
+    let displayName: String
+    let sizeText: String
+}
+
 /// 角标状态机（D5/D21）：就绪 / 会退回软件渲染 / 跑不起来 / 无法判定。
 enum AppLiveState: String {
     case ready

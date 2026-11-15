@@ -22,11 +22,11 @@
 #   installer-tool.sh runtime                     -> sysroot / dyld / shim / bridge / guest_version
 #   installer-tool.sh plan <app>                  -> the parsed launch plan (exit 5 if there is none)
 #   installer-tool.sh badge-state <app>           -> state / detail
-#   installer-tool.sh copy-app <src> <dst>        -> copied
-#   installer-tool.sh move-app <src> <dst>        -> moved / mode / source-removed
+#   installer-tool.sh copy-app <src> <dst> [--staging-dir=DIR]  -> copied
+#   installer-tool.sh move-app <src> <dst> [--staging-dir=DIR]  -> moved / mode / source-removed
 #   installer-tool.sh mount-dmg <dmg>             -> mount
 #   installer-tool.sh unmount-dmg <mount>         -> unmounted
-#   installer-tool.sh copy-from-dmg <dmg> <dst>   -> copied
+#   installer-tool.sh copy-from-dmg <dmg> <dst> [--staging-dir=DIR] -> copied
 #   installer-tool.sh unzip-app <zip> <workdir>   -> extracted
 #   installer-tool.sh register <bundle>           -> registered / skipped
 #   installer-tool.sh unregister <bundle>         -> unregistered / skipped
@@ -73,11 +73,11 @@ commands:
   badge-state <app>           judge an app: ready / warning / error / unknown
   version-ge <a> <b>          print ge=yes|no (numeric component comparison)
   badge-refresh <wrapper>     re-render a wrapper icon if its state drifted
-  copy-app <src> <dst>        copy a bundle with ditto (refuses to overwrite)
-  move-app <src> <dst>        move a bundle (rename on one volume, copy+verify+delete across)
+  copy-app <src> <dst> [--staging-dir=DIR]        copy a bundle with ditto (refuses to overwrite)
+  move-app <src> <dst> [--staging-dir=DIR]        move a bundle (rename on one volume, copy+verify+delete across)
   mount-dmg <dmg>             attach read-only, print the mount point
   unmount-dmg <mount>         detach a mounted image
-  copy-from-dmg <dmg> <dst>   mount, copy the app out, unmount again
+  copy-from-dmg <dmg> <dst> [--staging-dir=DIR]   mount, copy the app out, unmount again
   unzip-app <zip> <workdir>   expand into a new directory inside <workdir>
   register <bundle>           tell LaunchServices about a bundle
   unregister <bundle>         drop a bundle's LaunchServices registration
@@ -950,13 +950,56 @@ cmd_badge_refresh() {
 # 资源叉、HFS 元数据、扩展属性、ACL 与 quarantine（--norsrc 才关掉），所以"移动装"与"复制装"
 # 拿到的应用是一致的（D7）。
 
+# --- 搬运与暂存 --------------------------------------------------------------
+# 有 --staging-dir 时：先搬到暂存目录，成功后再 rename 到最终路径。中断只会在暂存目录里
+# 留下一个 .staging-* 目录，最终路径上不会出现半成品。暂存与最终路径同卷时 mv 是 rename
+# （原子的）；不同卷时 mv 退化成拷贝+删除，此时由调用方的“写前记录”兼底。
+
+STAGING_DIR=''
+SRC=''
+DST=''
+
+# 解析 <src> <dst> [--staging-dir=DIR]（选项可以出现在任意位置）。
+parse_src_dst() {
+  SRC=''; DST=''; STAGING_DIR=''
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --staging-dir=*) STAGING_DIR=${1#--staging-dir=} ; shift ;;
+      --*) die "unknown option: $1" ;;
+      *) if [ -z "$SRC" ]; then SRC=$1
+         elif [ -z "$DST" ]; then DST=$1
+         else die "too many arguments: $1"; fi
+         shift ;;
+    esac
+  done
+  [ -n "$SRC" ] && [ -n "$DST" ]
+}
+
+# 把 $1 搬到 $2；其余参数是“怎么搬”（例如 ditto）。有 STAGING_DIR 时走暂存。
+move_via_staging() {
+  local src=$1 dst=$2; shift 2
+  mkdir -p "$(dirname "$dst")" || return 1
+  if [ -z "$STAGING_DIR" ]; then
+    "$@" "$src" "$dst"
+    return
+  fi
+  local stage leaf
+  mkdir -p "$STAGING_DIR" || return 1
+  stage="$STAGING_DIR/.staging-$$-$(date +%s)"
+  rm -rf "$stage"
+  mkdir -p "$stage" || return 1
+  leaf=$(basename "$dst")
+  if ! "$@" "$src" "$stage/$leaf"; then rm -rf "$stage"; return 1; fi
+  if ! mv "$stage/$leaf" "$dst"; then rm -rf "$stage"; return 1; fi
+  rm -rf "$stage"
+}
+
 cmd_copy_app() {
-  [ $# -eq 2 ] || usage
-  local src=$1 dst=$2
+  parse_src_dst "$@" || usage
+  local src=$SRC dst=$DST
   [ -e "$src" ] || die "no such file: $src"
   [ -e "$dst" ] && die "destination already exists: $dst"
-  mkdir -p "$(dirname "$dst")" || die "cannot create $(dirname "$dst")"
-  ditto "$src" "$dst" || die "ditto failed for $src"
+  move_via_staging "$src" "$dst" ditto || die "ditto failed for $src"
   echo "copied=$dst"
 }
 
@@ -979,8 +1022,8 @@ tree_signature() {  # $1 = bundle root
 }
 
 cmd_move_app() {
-  [ $# -eq 2 ] || usage
-  local src=$1 dst=$2
+  parse_src_dst "$@" || usage
+  local src=$SRC dst=$DST
   [ -e "$src" ] || die "no such file: $src"
   [ -e "$dst" ] && die "destination already exists: $dst"
 
@@ -988,7 +1031,15 @@ cmd_move_app() {
   destdir=$(dirname "$dst")
   mkdir -p "$destdir" || die "cannot create $destdir"
 
-  if [ "$(stat -f %d "$src")" = "$(stat -f %d "$destdir")" ]; then
+  if [ -n "$STAGING_DIR" ]; then
+    # 传了 --staging-dir 就统一走暂存，不再分同卷/跳卷两条路径（design D6）。
+    move_via_staging "$src" "$dst" ditto || die "ditto failed for $src"
+    [ "$(tree_signature "$src")" = "$(tree_signature "$dst")" ] ||
+      { warn "copied tree does not match the source; source kept at $src"; exit 1; }
+    mode=staged
+    rm -rf "$src" && echo "source-removed=yes" ||
+      { echo "source-removed=no"; warn "could not remove the source at $src"; }
+  elif [ "$(stat -f %d "$src")" = "$(stat -f %d "$destdir")" ]; then
     mv "$src" "$dst" || die "mv failed for $src"
     mode=same-volume
   else
@@ -1073,8 +1124,8 @@ EOF
 }
 
 cmd_copy_from_dmg() {
-  [ $# -eq 2 ] || usage
-  local dmg=$1 dst=$2
+  parse_src_dst "$@" || usage
+  local dmg=$SRC dst=$DST
   local mount
   mount=$(cmd_mount_dmg "$dmg") || { warn "mount reported a failure"; exit 1; }
   mount=${mount#mount=}
@@ -1126,7 +1177,7 @@ EOF
 
   local first
   first=$(printf '%s\n' "$launchable" | head -1)
-  ditto "$first" "$dst" || { echo "unmounted=$mount"; die "ditto failed for $first"; }
+  move_via_staging "$first" "$dst" ditto || { echo "unmounted=$mount"; die "ditto failed for $first"; }
   echo "mount=$mount"
   echo "copied=$dst"
   hdiutil detach "$mount" >/dev/null 2>&1 || true
