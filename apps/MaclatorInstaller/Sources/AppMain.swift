@@ -25,6 +25,18 @@ struct MaclatorInstallerMain {
                             appsDir: appsDir))
         }
 
+        // 无头更新指向：`--update-runtime <bundleID>`
+        if let i = args.firstIndex(of: "--update-runtime"), i + 1 < args.count {
+            exit(runUpdateRuntime(bundleID: args[i + 1]))
+        }
+
+        // 无头重建：`--rebuild <bundleID>`，验证 D28 的“只丢了外壳”能修回来。
+        if let i = args.firstIndex(of: "--rebuild"), i + 1 < args.count {
+            exit(runRebuild(bundleID: args[i + 1],
+                            appsDir: args.last(where: { $0.hasPrefix("--apps-dir=") })
+                                .map { String($0.dropFirst("--apps-dir=".count)) }))
+        }
+
         let app = NSApplication.shared
         let delegate = AppDelegate(tool: .bundled())
         app.delegate = delegate
@@ -46,6 +58,50 @@ struct MaclatorInstallerMain {
                 print("bundle_id=\(c.identity.bundleID)")
                 print("exe=\(c.exe)")
             }
+            return 0
+        } catch {
+            FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+            return 1
+        }
+    }
+
+    private static func runUpdateRuntime(bundleID: String) -> Int32 {
+        let tool = InstallerTool.bundled()
+        let runner = InstallRunner(tool: tool, scriptsDir: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("scripts", isDirectory: true))
+        do {
+            let sysroot = try runner.updateRuntime(bundleID: bundleID)
+            print("updated sysroot=" + sysroot)
+            return 0
+        } catch {
+            let msg = "error: " + String(describing: error) + "\n"
+            FileHandle.standardError.write(Data(msg.utf8))
+            return 1
+        }
+    }
+
+    private static func runRebuild(bundleID: String, appsDir: String?) -> Int32 {
+        let tool = InstallerTool.bundled()
+
+        func scriptsDir() -> URL {
+            URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()      // Sources
+                .deletingLastPathComponent()      // MaclatorInstaller
+                .deletingLastPathComponent()      // apps
+                .deletingLastPathComponent()      // repo root
+                .appendingPathComponent("scripts", isDirectory: true)
+        }
+
+        let runner = appsDir.map { InstallRunner(tool: tool, scriptsDir: scriptsDir(),
+                                                applicationsDir: URL(fileURLWithPath: $0, isDirectory: true)) }
+            ?? InstallRunner(tool: tool, scriptsDir: scriptsDir())
+        do {
+            let wrapper = try runner.rebuildWrapper(bundleID: bundleID) { _, text in
+                print("progress: \(text)")
+            }
+            print("rebuilt=" + wrapper.path)
             return 0
         } catch {
             FileHandle.standardError.write(Data("error: \(error)\n".utf8))

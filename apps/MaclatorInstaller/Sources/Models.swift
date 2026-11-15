@@ -30,6 +30,26 @@ enum InstallerHome {
 
 import Foundation
 
+/// D28 对账：一条记录在磁盘上缺了什么。两者都缺时按“更外层”的报（外壳先没）。
+enum MissingKind {
+    case none
+    case wrapper          // /Applications 下的外壳没了 -> 可重建
+    case store            // 受管存储里的原包没了 -> 只能移除记录
+    case native           // 原生安装的包没了 -> 只能移除记录
+
+    var label: String {
+        switch self {
+        case .none:    return ""
+        case .wrapper: return "外壳缺失"
+        case .store:   return "原包缺失"
+        case .native:  return "应用缺失"
+        }
+    }
+
+    /// 还能不能重建外壳：只有原包还在、只丢了外壳才行。
+    var canRebuild: Bool { self == .wrapper }
+}
+
 /// 单个已安装条目。
 struct InstalledApp: Identifiable, Hashable {
     var id: String { bundleID }
@@ -54,6 +74,10 @@ struct InstalledApp: Identifiable, Hashable {
     var liveDetail: String = ""
     /// 4.1 的体积文本。在后台判定阶段算一次（目录体积扫描不能放在 viewFor 里，会卡 UI）。
     var sizeText: String = ""
+    /// D28 对账结果：磁盘上的外壳或原包不见了。`.none` 表示一切正常。
+    var missing: MissingKind = .none
+    /// D17：当前生效的运行时与安装时记录的不一致，提示“更新指向”。
+    var runtimeDrifted: Bool = false
 
     init?(dict: [String: Any]) {
         guard let bundleID = dict["bundle_id"] as? String,

@@ -20,6 +20,8 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     private let revealButton = NSButton(title: "定位", target: nil, action: nil)
     private let uninstallButton = NSButton(title: "卸载", target: nil, action: nil)
     private let cancelButton = NSButton(title: "取消", target: nil, action: nil)
+    private let rebuildButton = NSButton(title: "重建外壳", target: nil, action: nil)
+    private let updateRuntimeButton = NSButton(title: "更新指向", target: nil, action: nil)
     private let statusLine = NSTextField(labelWithString: "")
     private let logButton = NSButton(title: "日志…", target: nil, action: nil)
     private let chooseButton = NSButton(title: "选择文件…", target: nil, action: nil)
@@ -108,6 +110,8 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             (runButton, #selector(runSelected)),
             (revealButton, #selector(revealSelected)),
             (uninstallButton, #selector(uninstallSelected)),
+            (rebuildButton, #selector(rebuildSelected)),
+            (updateRuntimeButton, #selector(updateRuntimeSelected)),
             (cancelButton, #selector(cancelInstall)),
         ]
         for (button, selector) in actionPairs {
@@ -117,6 +121,8 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             actionStack.addArrangedSubview(button)
         }
         cancelButton.isHidden = true
+        rebuildButton.isHidden = true
+        updateRuntimeButton.isHidden = true
         view.addSubview(actionStack)
 
         let statusStack = NSStackView()
@@ -310,24 +316,29 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     }
 
     /// 打开时对账（D28）：state 说有、磁盘上没有的东西，标出来而不是假装正常。
+    /// D28：把 state 里每一条拿去跟磁盘比一遍。**只读**，只更新展示状态；
+    /// 真正的修复（重建外壳 / 移除记录）都要用户点确认。
     private func reconcileOnOpen() {
         let fm = FileManager.default
+        let maclatorHome = InstallerHome.maclatorDir.path
         for i in apps.indices {
-            switch apps[i].arch {
+            let app = apps[i]
+            switch app.arch {
             case "arm64-only":
-                if let w = apps[i].wrapperPath, !fm.fileExists(atPath: w) {
-                    apps[i].liveState = .unknown
-                }
-                if let s = apps[i].storePath {
-                    let maclatorHome = InstallerHome.maclatorDir.path
-                    if !fm.fileExists(atPath: (maclatorHome as NSString).appendingPathComponent(s)) {
-                        apps[i].liveState = .unknown
-                    }
+                let wrapperGone = app.wrapperPath.map { !fm.fileExists(atPath: $0) } ?? true
+                let storeGone = app.storePath.map { !fm.fileExists(atPath: Self.resolve($0, maclatorHome: maclatorHome)) } ?? false
+                if wrapperGone && storeGone {
+                    apps[i].missing = .store     // 都没了：外壳重建也没东西可指
+                } else if wrapperGone {
+                    apps[i].missing = .wrapper   // 只丢了外壳：可重建
+                } else if storeGone {
+                    apps[i].missing = .store
+                } else {
+                    apps[i].missing = .none
                 }
             default:
-                if let n = apps[i].nativePath, !fm.fileExists(atPath: n) {
-                    apps[i].liveState = .unknown
-                }
+                let nativeGone = app.nativePath.map { !fm.fileExists(atPath: $0) } ?? true
+                apps[i].missing = nativeGone ? .native : .none
             }
         }
     }
@@ -345,6 +356,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
                 drifted.append(apps[i].displayName)
                 apps[i].liveState = .unknown
                 apps[i].liveDetail = "运行时已变化，请更新指向"
+                apps[i].runtimeDrifted = true
                 continue
             }
             // dyld 为空表示“当时用的就是宿主 dyld”；现在若有效 dyld 变了同样算漂移。
@@ -352,11 +364,18 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
                 drifted.append(apps[i].displayName)
                 apps[i].liveState = .unknown
                 apps[i].liveDetail = "运行时已变化，请更新指向"
+                apps[i].runtimeDrifted = true
             }
         }
         if !drifted.isEmpty {
             statusLine.stringValue += "  ⚠ 运行时已变化（" + drifted.joined(separator: "、") + "）"
         }
+    }
+
+    /// 把 `store_path`（相对 `~/.maclator`，或已经是绝对路径）还原成磁盘路径。
+    private static func resolve(_ rel: String, maclatorHome: String) -> String {
+        if rel.hasPrefix("/") { return rel }
+        return (maclatorHome as NSString).appendingPathComponent(rel)
     }
 
     // MARK: - 列表
@@ -425,6 +444,8 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         }
         var parts = [app.displayName, app.arch, status]
         if !app.sizeText.isEmpty { parts.append(app.sizeText) }
+        // D28 对账结果优先显示：磁盘上没了就是没了，不能继续显示成“就绪”。
+        if app.missing != .none { parts.append("⚠ " + app.missing.label) }
 
         let label = NSTextField(labelWithString: parts.joined(separator: "   "))
         label.frame = NSRect(x: 48, y: 0, width: max(width - 56, 40), height: 40)
@@ -435,6 +456,20 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
 
     // MARK: - 动作
 
+    /// 选中变化：动作按钮要跟着变（之前一直全亮，选中空行也能点“卸载”）。
+    /// “重建外壳”只在“原包还在、只丢了外壳”时才出现（D28）。
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        let has = selectedInstalledApp != nil
+        runButton.isEnabled = has
+        revealButton.isEnabled = has
+        uninstallButton.isEnabled = has
+        let canRebuild = selectedInstalledApp?.missing.canRebuild ?? false
+        rebuildButton.isHidden = !canRebuild
+        rebuildButton.isEnabled = canRebuild
+        let drifted = selectedInstalledApp?.runtimeDrifted ?? false
+        updateRuntimeButton.isHidden = !drifted
+        updateRuntimeButton.isEnabled = drifted
+    }
     @objc private func chooseFile() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
@@ -541,6 +576,90 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
                                            completionHandler: nil)
     }
 
+    /// 重建外壳（D28）：只重新生成 `/Applications` 下的条目，不动受管存储里的原包。
+    @objc private func rebuildSelected() {
+        guard let app = selectedInstalledApp else { singleLine.stringValue = "请先在列表里选中一个应用"; return }
+        guard app.missing.canRebuild else {
+            showInlineError("\(app.displayName)：原包也不在了，无法重建——只能移除这条记录")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "重建 \(app.displayName) 的外壳？"
+        alert.informativeText = "受管存储里的应用不会动，只重新生成 /Applications 下的外壳条目。"
+        alert.addButton(withTitle: "重建")
+        alert.addButton(withTitle: "取消")
+        alert.buttons.last?.keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        singleLine.stringValue = "正在重建 \(app.displayName) 的外壳…"
+        installing = true
+        progress.startAnimation(nil)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let runner = InstallRunner(tool: self.tool, scriptsDir: self.scriptsDir())
+            do {
+                let wrapper = try runner.rebuildWrapper(bundleID: app.bundleID) { _, text in
+                    DispatchQueue.main.async { self.singleLine.stringValue = text }
+                }
+                DispatchQueue.main.async {
+                    self.installing = false
+                    self.progress.stopAnimation(nil)
+                    self.singleLine.stringValue = "已重建 \(wrapper.lastPathComponent)"
+                    self.reloadApps()
+                    self.reloadTable()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.installing = false
+                    self.progress.stopAnimation(nil)
+                    self.showInlineError(String(describing: error))
+                }
+            }
+        }
+    }
+
+    /// 更新指向（4.2 / D17）：把外壳里的 sysroot / dyld 换成当前生效的那一套。
+    /// 只改外壳，不动受管存储里的原包。
+    @objc private func updateRuntimeSelected() {
+        guard let app = selectedInstalledApp else { singleLine.stringValue = "请先在列表里选中一个应用"; return }
+        guard app.wrapperPath != nil else {
+            showInlineError(app.displayName + "：原生安装，没有运行时指向可更新")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "更新 " + app.displayName + " 的运行时指向？"
+        alert.informativeText = "将把外壳里的 sysroot 与 dyld 改成当前生效的运行时：\n\(runtime.sysroot)\n\n受管存储里的应用不会动。"
+        alert.addButton(withTitle: "更新")
+        alert.addButton(withTitle: "取消")
+        alert.buttons.last?.keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        singleLine.stringValue = "正在更新 " + app.displayName + " 的指向…"
+        installing = true
+        progress.startAnimation(nil)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let runner = InstallRunner(tool: self.tool, scriptsDir: self.scriptsDir())
+            do {
+                let sysroot = try runner.updateRuntime(bundleID: app.bundleID)
+                DispatchQueue.main.async {
+                    self.installing = false
+                    self.progress.stopAnimation(nil)
+                    self.singleLine.stringValue = "已更新 " + app.displayName + " 的指向 → " + sysroot
+                    self.reloadApps()
+                    self.reloadTable()
+                    self.flagRuntimeDrift()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.installing = false
+                    self.progress.stopAnimation(nil)
+                    self.showInlineError(String(describing: error))
+                }
+            }
+        }
+    }
+
     /// 定位：在 Finder 里打开受管存储中该应用所在的位置。
     @objc private func revealSelected() {
         guard let app = selectedInstalledApp else { singleLine.stringValue = "请先在列表里选中一个应用"; return }
@@ -629,22 +748,11 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         do {
             let inspector = inspector()
             let candidates = try inspector.inspect(url: url)
-            var chosen = candidates
-            var multiNote = ""
-            if candidates.count > 1 {
-                // spec：多个候选必须让用户选，不能自行挑选。下一步是给确认单加一个下拉框；
-                // 在那之前明确告诉用户，并在日志里列出全部候选。
-                NSLog("多个候选应用（暂取第一个用于预览确认单）：%@",
-                      candidates.map(\.bundleURL.path).joined(separator: ", "))
-                multiNote = "（找到 \(candidates.count) 个应用，将弹出选择；此处显示第一个）"
-                chosen = Array(candidates.prefix(1))
-            }
-            guard let first = chosen.first else { return }
+            guard let first = candidates.first else { return }
             // 不再二次探测：inspect() 已把 arch / identity / 体积全部快照好。
             // （DMG 在 inspect 返回时已卸载，这里再调 arch 只会得到
             //  “not an application bundle”，这就是之前拖 DMG 失败的根因。）
             let kind = first.kind
-            let arch = first.arch
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.progress.stopAnimation(nil)
@@ -653,8 +761,9 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
                 self.pendingCandidates = candidates
                 self.pendingKind = kind
                 self.pendingSourceURL = url
-                self.showConfirmation(candidate: first, kind: kind, arch: arch,
-                                      note: multiNote + arch.explanation)
+                // 多个候选时确认单里会有下拉框（D29），所以这里传全部候选，
+                // 不再自行取第一个、也不再写“将弹出选择”这种说了没做的提示。
+                self.showConfirmation(candidates: candidates, kind: kind, note: "")
             }
         } catch {
             DispatchQueue.main.async { [weak self] in
@@ -670,38 +779,19 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             }
         }
     }
-    private func showConfirmation(candidate: CandidateApp, kind: InstallCandidate.Kind,
-                                  arch: ArchKind, note: String)
+    private func showConfirmation(candidates: [CandidateApp], kind: InstallCandidate.Kind, note: String)
     {
-        let displayName = candidate.bundleURL.deletingPathExtension().lastPathComponent
+        guard let first = candidates.first else { return }
 
-        // 体积用探测期快照：.dmg 的候选路径此时已随 unmount 消失，现场枚举只会得到 0。
-        let size = ByteCountFormatter.string(fromByteCount: Int64(candidate.size), countStyle: .file)
-        let target: String
-        switch arch {
-        case .arm64Only:
-            target = "~/.maclator/apps/\(displayName).app"
-        case .universal:
-            target = "/Applications/\(displayName).app（原生安装，无外壳）"
-        case .intelOnly:
-            showInlineError("\(displayName)：\(arch.explanation)，已拒绝安装")
-            return
-        }
+        // 多候选：确认单里给一个下拉框（D29），详情随选中项实时变化。
+        let picker: CandidatePicker? = candidates.count > 1 ? CandidatePicker(candidates: candidates) : nil
+        let selected = picker?.selected ?? first
+        let displayName = selected.bundleURL.deletingPathExtension().lastPathComponent
 
         let alert = NSAlert()
-        alert.messageText = "确认安装 \(displayName)？"
-        var info = "\(arch.rawValue)  ·  \(size)  ·  → \(target)\n\(note)"
-        // 搬运语义按来源分三种（D8）。文案必须与实际行为一致：
-        // 说“移动”而实际没动过用户的文件，比不说更糟。
-        switch kind {
-        case .dmg:
-            info += "\n（.dmg 来源只能复制；如需删除原始镜像请在访达里手动删）"
-        case .zip:
-            info += "\n（从 zip 解压后安装到受管存储；原始 zip 会保留在原处）"
-        case .app:
-            info += "\n默认移动：原文件将不再留在原处。需要保留原文件请选“复制”。"
-        }
-        alert.informativeText = info
+        alert.messageText = "确认安装 " + displayName + "？"
+        alert.informativeText = Self.confirmationBody(for: selected, kind: kind, note: note)
+        if let v = picker?.view { alert.accessoryView = v }
         switch kind {
         case .dmg:
             alert.addButton(withTitle: "复制安装")
@@ -712,23 +802,59 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             alert.addButton(withTitle: "复制安装")
         }
         alert.addButton(withTitle: "取消")
-        // Escape 就是取消（spec：确认单上 Return 走主按钮、Escape 取消）。
-        // NSAlert 只认按钮的 keyEquivalent，所以要显式挂到最后一个按钮上。
+        // Escape 就是取消（spec L379：主按钮 Return、取消 Escape）。
         alert.buttons.last?.keyEquivalent = "\u{1b}"
+
         let response = alert.runModal()
+        let chosen = picker?.selected ?? first
+
+        // 架构分流（spec L52）：x86_64-only 直接拒绝并说明，不进入安装。
+        if chosen.arch == .intelOnly {
+            showInlineError(chosen.bundleURL.lastPathComponent + "：" + ArchKind.intelOnly.explanation + "，已拒绝安装")
+            return
+        }
         switch (kind, response) {
         case (.dmg, .alertFirstButtonReturn):
-            startInstall(candidate: candidate, kind: kind, copy: true)
+            startInstall(candidate: chosen, kind: kind, copy: true)
         case (.zip, .alertFirstButtonReturn):
             // .zip 恒为复制（D8），copy 传什么都一样，这里传 true 只是与文案一致。
-            startInstall(candidate: candidate, kind: kind, copy: true)
+            startInstall(candidate: chosen, kind: kind, copy: true)
         case (.app, .alertFirstButtonReturn):
-            startInstall(candidate: candidate, kind: kind, copy: false)   // 移动
+            startInstall(candidate: chosen, kind: kind, copy: false)   // 移动
         case (.app, .alertSecondButtonReturn):
-            startInstall(candidate: candidate, kind: kind, copy: true)    // 复制
+            startInstall(candidate: chosen, kind: kind, copy: true)    // 复制
         default:
             break                                                          // 取消
         }
+    }
+
+    /// 确认单的静态正文（不含多候选选择器，那是 accessory view 里的事）。
+    private static func confirmationBody(for c: CandidateApp, kind: InstallCandidate.Kind,
+                                        note: String) -> String
+    {
+        let displayName = c.bundleURL.deletingPathExtension().lastPathComponent
+        let size = ByteCountFormatter.string(fromByteCount: Int64(c.size), countStyle: .file)
+        let target: String
+        switch c.arch {
+        case .arm64Only:
+            target = "~/.maclator/apps/" + displayName + ".app"
+        case .universal:
+            target = "/Applications/" + displayName + ".app（原生安装，无外壳）"
+        case .intelOnly:
+            target = "（无需安装）"
+        }
+        var info = c.arch.rawValue + "  ·  " + size + "  ·  → " + target + "\n" + note
+        // 搬运语义按来源分三种（D8）。文案必须与实际行为一致：
+        // 说“移动”而实际没动过用户的文件，比不说更糟。
+        switch kind {
+        case .dmg:
+            info += "\n（.dmg 来源只能复制；如需删除原始镜像请在访达里手动删）"
+        case .zip:
+            info += "\n（从 zip 解压后安装到受管存储；原始 zip 会保留在原处）"
+        case .app:
+            info += "\n默认移动：原文件将不再留在原处。需要保留原文件请选“复制”。"
+        }
+        return info
     }
 
     private func showInlineError(_ text: String) {
@@ -821,6 +947,83 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     }
 }
 
+/// 确认单里“多候选”那一段的下拉框（D29）。
+///
+/// 存在的意义是让确认单上的名称/架构/体积真的跟随选中项变化——否则用户选了 B，
+/// 正文却还写着 A 的架构与体积，比不给选择更糟。
+private final class CandidatePicker {
+    let candidates: [CandidateApp]
+    let view: NSView
+    private let popup: NSPopUpButton
+    private let details: NSTextField
+
+    init(candidates: [CandidateApp]) {
+        self.candidates = candidates
+
+        let box = NSStackView()
+        box.orientation = .vertical
+        box.alignment = .leading
+        box.spacing = 6
+
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.spacing = 8
+        let tag = NSTextField(labelWithString: "应用：")
+        let p = NSPopUpButton()
+        for c in candidates {
+            p.addItem(withTitle: c.bundleURL.lastPathComponent + "   —   " + Self.shortDetail(c))
+        }
+        let d = NSTextField(labelWithString: "")
+        d.lineBreakMode = .byWordWrapping
+        d.maximumNumberOfLines = 3
+        d.preferredMaxLayoutWidth = 400
+
+        row.addArrangedSubview(tag)
+        row.addArrangedSubview(p)
+        box.addArrangedSubview(row)
+        box.addArrangedSubview(d)
+        box.frame = NSRect(x: 0, y: 0, width: 420, height: 64)
+
+        // 所有 let 都赋完值再碰 self，否则 Swift 会说 "used before being initialized"。
+        self.popup = p
+        self.details = d
+        self.view = box
+        p.target = self
+        p.action = #selector(selectionChanged)
+        render()
+    }
+
+    /// 用户当前选中的候选（下拉框至少有一项，索引不会越界）。
+    var selected: CandidateApp {
+        candidates[min(max(popup.indexOfSelectedItem, 0), candidates.count - 1)]
+    }
+
+    @objc private func selectionChanged() { render() }
+
+    private func render() {
+        details.stringValue = Self.detail(selected)
+    }
+
+    /// 下拉项右侧的简短说明：体积 + 架构。
+    private static func shortDetail(_ c: CandidateApp) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(c.size), countStyle: .file)
+            + "  " + c.arch.rawValue
+    }
+
+    /// 详情行：架构解释 + 体积 + 目标位置；x86_64-only 直接说清楚它会被拒绝。
+    private static func detail(_ c: CandidateApp) -> String {
+        let name = c.bundleURL.deletingPathExtension().lastPathComponent
+        let size = ByteCountFormatter.string(fromByteCount: Int64(c.size), countStyle: .file)
+        switch c.arch {
+        case .arm64Only:
+            return c.arch.explanation + "\n" + size + "  ·  → ~/.maclator/apps/" + name + ".app"
+        case .universal:
+            return c.arch.explanation + "\n" + size + "  ·  → /Applications/" + name + ".app"
+        case .intelOnly:
+            return c.arch.explanation + "\n" + size + "  ·  会被拒绝"
+        }
+    }
+}
 /// 接受拖放的区域：只收文件 URL，别的类型直接拒绝（spec：不支持的输入当场拒绝）。
 final class DropView: NSView {
     var onDrop: ((URL) -> Void)?

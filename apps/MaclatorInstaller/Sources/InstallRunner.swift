@@ -156,6 +156,18 @@ final class InstallRunner {
         // 全新安装与重装的失败语义不同，所以分成两条路，不混在一起写。
         // universal 没有受管副本也没有外壳，重装就是覆盖 /Applications 下那个原生包。
         let oldEntry = try existingEntry(bundleID: identity.bundleID)
+
+        // 自装自己（D30）：来源就是受管存储里那一份时，重装毫无意义（只会把自己复制给自己），
+        // 必须直接拒绝并说明，而不是走一遍替换。
+        if let old = oldEntry, let storeRel = old["store_path"] as? String, !storeRel.isEmpty {
+            let storeURL = storeRel.hasPrefix("/")
+                ? URL(fileURLWithPath: storeRel, isDirectory: true)
+                : InstallerHome.maclatorDir.appendingPathComponent(storeRel, isDirectory: true)
+            if storeURL.path == plan.candidate.bundleURL.path {
+                throw InstallError.failed("这个来源就是已安装的那一份（" + storeRel + "），无需重新安装")
+            }
+        }
+
         if plan.isNative {
             if oldEntry != nil {
                 if let n = oldEntry?["native_path"] as? String {
@@ -317,6 +329,94 @@ final class InstallRunner {
         try fm.moveItem(at: stageWrapper, to: finalWrapper)
     }
 
+    // MARK: - 重建外壳（D28）
+
+    /// 重建丢失的外壳：**不搬动**受管存储里的原包，只重新生成 `/Applications` 下的外壳条目。
+    /// 运行时、日志基名、身份都从 state 里读回，保证与原来那条外壳等价。
+    func rebuildWrapper(bundleID: String,
+                        onProgress: @escaping (Double, String) -> Void = { _, _ in }) throws -> URL {
+        guard let entry = try existingEntry(bundleID: bundleID) else {
+            throw InstallError.failed("没有这个应用的记录，无法重建")
+        }
+        guard let storeRel = entry["store_path"] as? String, !storeRel.isEmpty else {
+            throw InstallError.failed("这条记录没有受管副本（可能是原生安装），不需要重建外壳")
+        }
+        let storeURL = storeRel.hasPrefix("/")
+            ? URL(fileURLWithPath: storeRel, isDirectory: true)
+            : InstallerHome.maclatorDir.appendingPathComponent(storeRel, isDirectory: true)
+        guard FileManager.default.fileExists(atPath: storeURL.path) else {
+            throw InstallError.failed("受管副本也不在了，没有东西可指——只能移除这条记录")
+        }
+
+        // 外壳名优先沿用旧外壳的文件名（这样重建后用户看到的还是同一个名字），
+        // 旧外壳不存在时才退回净化后的显示名。
+        let displayName = (entry["display_name"] as? String) ?? storeURL.deletingPathExtension().lastPathComponent
+        let oldWrapperPath = entry["wrapper_path"] as? String
+        let wrapperName: String
+        if let op = oldWrapperPath, !op.isEmpty {
+            wrapperName = URL(fileURLWithPath: op).deletingPathExtension().lastPathComponent
+        } else {
+            let f = try tool.run("sanitize-name", displayName)
+            wrapperName = f["name"] ?? displayName
+        }
+
+        let rt = entry["runtime"] as? [String: Any]
+        let runtime = ResolvedRuntime(sysroot: (rt?["sysroot"] as? String) ?? "",
+                                      dyld: (rt?["dyld"] as? String) ?? "")
+
+        // 日志基名：优先沿用旧外壳里的（它就是原来那一个）；外壳已经没了才重新算。
+        let logBase: String
+        if let op = oldWrapperPath,
+           let plist = NSDictionary(contentsOfFile:
+               (op as NSString).appendingPathComponent("Contents/Info.plist")),
+           let b = plist["MaclatorLogBase"] as? String, !b.isEmpty
+        {
+            logBase = b
+        } else {
+            let f = (try? tool.run("log-name", storeURL.path)) ?? [:]
+            logBase = f["log_name"] ?? "maclator"
+        }
+
+        let identity = InstallerIdentity(
+            bundleID: bundleID,
+            wrapperFileName: wrapperName,
+            displayName: displayName,
+            wrapperBundleID: "com.maclator.wrapper." + bundleID,
+            logBase: logBase)
+
+        let arch: ArchKind = (entry["arch"] as? String) == "universal" ? .universal : .arm64Only
+        let candidate = CandidateApp(bundleURL: storeURL, arch: arch, exe: "",
+                                     size: 0, identity: identity, kind: .app)
+        let plan = InstallPlan(candidate: candidate, archivePath: nil,
+                               source: InstallCandidate(appURL: storeURL,
+                                                        sourceDescription: storeURL.lastPathComponent,
+                                                        kind: .app),
+                               mode: .copy,
+                               destination: applicationsDir
+                                   .appendingPathComponent("\(wrapperName).app", isDirectory: true),
+                               isNative: false)
+
+        onProgress(0.3, "正在判定运行状态…")
+        let badge = (try? badgeState(for: storeURL)) ?? "unknown"
+        onProgress(0.5, "正在重新生成外壳…")
+        let iconStage = renderBadgeIcon(storeURL: storeURL, state: badge)
+        defer { iconStage.map { _ = try? FileManager.default.removeItem(at: $0.deletingLastPathComponent()) } }
+        let wrapperURL = try buildWrapper(plan: plan, identity: identity, storeURL: storeURL,
+                                          runtime: runtime, badgeIcon: iconStage)
+
+        onProgress(0.85, "正在注册…")
+        register(wrapperURL)
+
+        // 写回 state：wrapper_path 与 badge_state 都要更新，否则下次打开还会认为外壳缺失。
+        var updated = entry
+        updated["wrapper_path"] = wrapperURL.path
+        updated["badge_state"] = badge
+        let data = try JSONSerialization.data(withJSONObject: updated)
+        _ = try tool.run("state-put", bundleID, stdin: String(data: data, encoding: .utf8))
+        onProgress(1.0, "重建完成")
+        return wrapperURL
+    }
+
     private static func isOwnWrapper(_ url: URL, expectedID: String) -> Bool {
         guard let plist = NSDictionary(contentsOfFile:
             url.appendingPathComponent("Contents/Info.plist").path),
@@ -435,6 +535,60 @@ final class InstallRunner {
             if FileManager.default.fileExists(atPath: url.path) { return url }
         }
         return bundle  // 实在没有图标文件才交给 NSWorkspace（可能会带修饰，总比空白好）
+    }
+
+    // MARK: - 更新运行时指向（D17 / 4.2）
+
+    /// 把已装应用外壳里的运行时指向换成**当前生效**的那一套。
+    /// 只改外壳自己的 Info.plist，不动受管存储里的原包。
+    ///
+    /// 顺序很关键：改完 plist 必须重新 ad-hoc 签名，否则资源封印失效；
+    /// 签完再重新注册，让 LaunchServices 看到新的包。
+    func updateRuntime(bundleID: String) throws -> String {
+        guard let entry = try existingEntry(bundleID: bundleID) else {
+            throw InstallError.failed("没有这个应用的记录")
+        }
+        guard let wrapperPath = entry["wrapper_path"] as? String, !wrapperPath.isEmpty else {
+            throw InstallError.failed("这条记录没有外壳（原生安装不需要更新指向）")
+        }
+        let wrapper = URL(fileURLWithPath: wrapperPath, isDirectory: true)
+        guard FileManager.default.fileExists(atPath: wrapper.path) else {
+            throw InstallError.failed("外壳也不在了，先用“重建外壳”把它做出来")
+        }
+
+        let current = try resolveRuntime()
+        let plistURL = wrapper.appendingPathComponent("Contents/Info.plist")
+        guard var dict = NSDictionary(contentsOf: plistURL) as? [String: Any] else {
+            throw InstallError.failed("读不了外壳的 Info.plist")
+        }
+        dict["MaclatorSysroot"] = current.sysroot
+        dict["MaclatorDyld"] = current.dyld
+        guard (dict as NSDictionary).write(to: plistURL, atomically: true) else {
+            throw InstallError.failed("写不了外壳的 Info.plist")
+        }
+
+        // 改完内容必须重签，否则代码签名把资源封印对不上，系统可能拒绝启动。
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        process.arguments = ["-f", "-s", "-", wrapper.path]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw InstallError.failed("外壳重签名失败（codesign 退出 \(process.terminationStatus)）")
+        }
+        register(wrapper)
+
+        var updated = entry
+        let rt = updated["runtime"] as? [String: Any] ?? [:]
+        var newRt = rt
+        newRt["sysroot"] = current.sysroot
+        newRt["dyld"] = current.dyld
+        updated["runtime"] = newRt
+        let data = try JSONSerialization.data(withJSONObject: updated)
+        _ = try tool.run("state-put", bundleID, stdin: String(data: data, encoding: .utf8))
+        return current.sysroot
     }
 
     struct ResolvedRuntime { var sysroot = ""; var dyld = "" }
