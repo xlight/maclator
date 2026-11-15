@@ -27,6 +27,8 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     private let chooseButton = NSButton(title: "选择文件…", target: nil, action: nil)
     private var readOnlyBanner: NSTextField?
     private let progress = NSProgressIndicator()
+    /// state 不可读时为真：修改类动作全部置灰（D12）。
+    private var readOnly = false
 
     // 安装会话状态：识别到的候选 + 用户的选择（3.4/3.5/3.6 在同一页完成）。
     private var pendingCandidates: [CandidateApp] = []
@@ -299,9 +301,14 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     private func setReadOnly(_ on: Bool, reason: String = "") {
         readOnlyBanner?.removeFromSuperview()
         readOnlyBanner = nil
+        readOnly = on
         runButton.isEnabled = !on
         uninstallButton.isEnabled = !on
         chooseButton.isEnabled = !on
+        // 这两个也写 state，只读模式下点了只会失败，一并置灰。
+        // 选中变化时也要看 readOnly，否则选中一行就会把它们重新点亮。
+        rebuildButton.isEnabled = !on
+        updateRuntimeButton.isEnabled = !on
         guard on, let view = window?.contentView else { return }
         let banner = NSTextField(labelWithString: "状态文件损坏，已进入只读模式：" + friendlyError(reason))
         banner.textColor = .systemOrange
@@ -463,10 +470,10 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         runButton.isEnabled = has
         revealButton.isEnabled = has
         uninstallButton.isEnabled = has
-        let canRebuild = selectedInstalledApp?.missing.canRebuild ?? false
+        let canRebuild = (selectedInstalledApp?.missing.canRebuild ?? false) && !readOnly
         rebuildButton.isHidden = !canRebuild
         rebuildButton.isEnabled = canRebuild
-        let drifted = selectedInstalledApp?.runtimeDrifted ?? false
+        let drifted = (selectedInstalledApp?.runtimeDrifted ?? false) && !readOnly
         updateRuntimeButton.isHidden = !drifted
         updateRuntimeButton.isEnabled = drifted
     }

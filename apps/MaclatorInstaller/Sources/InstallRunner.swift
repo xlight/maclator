@@ -199,10 +199,16 @@ final class InstallRunner {
         onProgress(0.45, "正在判定运行状态…")
         let badge = (try? badgeState(for: storeURL)) ?? "unknown"
 
+        // 日志基名必须在拼外壳**之前**算好（D24：以最终落盘路径为准）。
+        // 以前是先给占位、等 build-wrapper 签完名再回改 plist——那会把 ad-hoc 签名的
+        // 资源封印改坏（实测 codesign: invalid Info.plist），系统可能拒绝启动。
+        onProgress(0.5, "正在算日志名…")
+        let finalIdentity = withLogBase(identity, logBase(for: storeURL))
+
         onProgress(0.55, "正在生成外壳…")
         let iconStage = renderBadgeIcon(storeURL: storeURL, state: badge)
         defer { iconStage.map { _ = try? FileManager.default.removeItem(at: $0.deletingLastPathComponent()) } }
-        let wrapperURL = try buildWrapper(plan: plan, identity: identity,
+        let wrapperURL = try buildWrapper(plan: plan, identity: finalIdentity,
                                           storeURL: storeURL, runtime: runtime,
                                           badgeIcon: iconStage)
 
@@ -215,6 +221,21 @@ final class InstallRunner {
                         nativePath: nil, arch: arch,
                         runtime: ["sysroot": runtime.sysroot, "dyld": runtime.dyld], badgeState: badge)
         onProgress(1.0, "安装完成")
+    }
+
+    /// 从落盘后的路径算日志基名（与 bundle id 无关，D24）。
+    private func logBase(for storeURL: URL) -> String {
+        let f = (try? tool.run("log-name", storeURL.path)) ?? [:]
+        return f["log_name"] ?? "maclator"
+    }
+
+    /// 换掉身份里的日志基名（结构体是不可变的，重建一份）。
+    private func withLogBase(_ identity: InstallerIdentity, _ logBase: String) -> InstallerIdentity {
+        InstallerIdentity(bundleID: identity.bundleID,
+                          wrapperFileName: identity.wrapperFileName,
+                          displayName: identity.displayName,
+                          wrapperBundleID: identity.wrapperBundleID,
+                          logBase: logBase)
     }
 
     // MARK: - 重装（D30）
@@ -258,7 +279,9 @@ final class InstallRunner {
             let iconStage = renderBadgeIcon(storeURL: stageStore, state: badge)
             defer { iconStage.map { _ = try? fm.removeItem(at: $0.deletingLastPathComponent()) } }
             // 外壳里的目标写**最终**路径（D16）：包先落在暂存名上，换过去之后指向的最终位置已经存在。
-            _ = try buildWrapper(plan: plan, identity: identity, storeURL: stageStore,
+            // 日志基名按**最终**落盘路径算（D24）；外壳先建在暂存名上，但换过去后路径就是 finalStore。
+            let reinstallIdentity = withLogBase(identity, logBase(for: finalStore))
+            _ = try buildWrapper(plan: plan, identity: reinstallIdentity, storeURL: stageStore,
                                  runtime: runtime, badgeIcon: iconStage,
                                  output: stageWrapper, targetApp: finalStore)
             stageWrapperBuilt = true
@@ -605,17 +628,6 @@ final class InstallRunner {
         return f["state"] ?? "unknown"
     }
 
-    /// 按最终落盘路径重算日志基名（D24），完成后写回外壳的 Info.plist。
-    /// build-wrapper.sh 已把 --log-base 写进去；这里做的是“搬运后再校准”。
-    private func refreshLogBase(wrapper: URL, storePath: String) {
-        let f = try? tool.run("log-name", storePath)
-        guard let base = f?["log_name"], !base.isEmpty else { return }
-        let plistURL = wrapper.appendingPathComponent("Contents/Info.plist")
-        guard var dict = NSDictionary(contentsOf: plistURL) as? [String: Any] else { return }
-        dict["MaclatorLogBase"] = base
-        (dict as NSDictionary).write(to: plistURL, atomically: true)
-    }
-
     /// - `output`：外壳包落在哪（默认为最终路径）。重装时先落到暂存名上，成功后再换到最终位置。
     /// - `targetApp`：写进外壳 Info.plist 的原包路径（默认为 `storeURL`）。重装时必须写**最终**路径，
     ///   因为外壳先建在暂存名上，但换过去之后它指向的是最终位置（D16）。
@@ -664,10 +676,6 @@ final class InstallRunner {
         guard process.terminationStatus == 0 else {
             let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             throw InstallError.failed("生成外壳失败：\(err)")
-        }
-        // build-wrapper 生成的外壳带了一个占位 logBase；落盘路径已定，按 D24 换成正确的。
-        if identity.logBase == "pending" {
-            refreshLogBase(wrapper: wrapperURL, storePath: storeURL.path)
         }
         return wrapperURL
     }
