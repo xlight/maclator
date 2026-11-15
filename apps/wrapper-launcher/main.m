@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <signal.h>
 #include <spawn.h>
 #include <string.h>
@@ -139,22 +140,107 @@ static void report_failure(NSString *title, NSString *body) {
 
 // 外壳被强制退出时，maclator 不能变成看不见的孤儿进程（D26）。收到终止请求就先带走整个
 // 子进程组，再退出。
+//
+// 只 killpg 不够：Chromium 一类应用的 helper 会自己调 setpgid 换进程组（沙箱要求），
+// 它们已经不在 maclator 的进程组里，killpg 够不着。实测：kill -TERM 外壳后两个
+// chrome_crashpad_handler 与一个 Chromium Helper 存活。所以这里**在杀之前**先把 maclator
+// 的所有后代 pid 记下来（死后它们会被 reparent 到 launchd，就查不到了），然后逐个收。
+static void collect_descendants(pid_t root, NSMutableArray<NSNumber *> *out, int depth) {
+    if (depth > 8 || root <= 0) return;
+    size_t need = proc_listchildpids(root, NULL, 0);
+    if (need == 0) return;
+    pid_t *buf = calloc(need, sizeof(pid_t));
+    if (!buf) return;
+    ssize_t got = proc_listchildpids(root, buf, need);
+    for (ssize_t i = 0; i < got; i++) {
+        pid_t c = buf[i];
+        if (c <= 0) continue;
+        [out addObject:@(c)];
+        collect_descendants(c, out, depth + 1);
+    }
+    free(buf);
+}
+
+// 受管包路径与 maclator 绝对路径：终止时用来匹配“游离在外”的 helper（见 kill_stray_guest_processes）。
+static NSString *g_target_path = nil;
+static NSString *g_binary_path = nil;
+
+// 兜底清理：chrome_crashpad_handler 一类 helper 会 double-fork 成 ppid=1、自成进程组，
+// 既不是我们的后代、也不在任何拿得到的进程组里，只能靠命令行匹配。
+//
+// 代价说清楚：若用户同时开了**同一个应用**的两个实例，这里会把另一个实例的 helper 一起收掉。
+// 两害相权：残留的孤儿会一直占着 CPU 且用户再也管不到它们（Dock 图标随外壳消失），
+// 比“多收一个 helper”严重，所以接受这个误差。
+static void kill_stray_guest_processes(void) {
+    if (g_binary_path.length == 0 || g_target_path.length == 0) return;
+    FILE *fp = popen("/bin/ps -ax -o pid=,command=", "r");
+    if (!fp) return;
+
+    char line[8192];
+    NSMutableArray<NSNumber *> *pids = [NSMutableArray array];
+    while (fgets(line, sizeof line, fp)) {
+        // 两个条件都要命中，避免误伤同名但无关的命令行
+        if (!strstr(line, g_binary_path.fileSystemRepresentation)) continue;
+        if (!strstr(line, g_target_path.fileSystemRepresentation)) continue;
+        int pid = atoi(line);
+        if (pid > 0 && pid != getpid()) [pids addObject:@(pid)];
+    }
+    pclose(fp);
+
+    for (NSNumber *n in pids) kill((pid_t)n.intValue, SIGTERM);
+    usleep(300 * 1000);
+    for (NSNumber *n in pids) {
+        pid_t p = (pid_t)n.intValue;
+        if (kill(p, 0) == 0) kill(p, SIGKILL);
+    }
+}
+
+// 把 maclator 及其所有后代收掉。可重入：重复调用时 g_child 已置 0，后代已死。
+static void terminate_child(void) {
+    if (g_child <= 0) return;
+    pid_t child = g_child;
+
+    NSMutableArray<NSNumber *> *desc = [NSMutableArray array];
+    collect_descendants(child, desc, 0);
+
+    // 1) 先温和地收整个进程组（maclator 自己 + 还在组里的 helper）
+    killpg(child, SIGTERM);
+    for (int i = 0; i < 40; i++) {          // 最多等 2 秒
+        int status = 0;
+        if (waitpid(child, &status, WNOHANG) == child) break;
+        usleep(50 * 1000);
+    }
+
+    // 2) 再逐个收后代：它们可能已自换进程组，killpg 够不着
+    for (NSNumber *n in desc) {
+        pid_t p = (pid_t)n.intValue;
+        if (kill(p, 0) == 0) kill(p, SIGTERM);
+    }
+    usleep(300 * 1000);
+    for (NSNumber *n in desc) {
+        pid_t p = (pid_t)n.intValue;
+        if (kill(p, 0) == 0) kill(p, SIGKILL);
+    }
+
+    // 3) 还有一层：chrome_crashpad_handler 一类 helper 会 double-fork 成 ppid=1、自成进程组，
+    //    既不是我们的后代、也不在任何我们拿得到的进程组里。只能按命令行匹配兜底。
+    kill_stray_guest_processes();
+
+    // 4) 最后确认 maclator 自己也走了
+    killpg(child, SIGKILL);
+    int status = 0;
+    waitpid(child, &status, 0);
+    g_child = 0;
+}
+
+// 信号处理函数只做一件事：置标志。真正的收尾在主流程里做（信号处理函数里调
+// proc_listchildpids / kill 不够安全，而且会把状态搞乱）。
+static volatile sig_atomic_t g_terminate = 0;
 static void on_terminate(int sig) {
     (void)sig;
-    if (g_child > 0) {
-        killpg(g_child, SIGTERM);
-        // 给它一点时间自己收尾，别一上来就 SIGKILL。
-        for (int i = 0; i < 40; i++) {
-            int status = 0;
-            if (waitpid(g_child, &status, WNOHANG) == g_child) {
-                _exit(0);
-            }
-            usleep(50 * 1000);
-        }
-        killpg(g_child, SIGKILL);
-    }
-    _exit(0);
+    g_terminate = 1;
 }
+
 
 static void write_all(int fd, const char *text) {
     size_t len = strlen(text);
@@ -174,6 +260,10 @@ int main(int argc, const char *argv[]) {
         NSString *sysroot = [bundle objectForInfoDictionaryKey:kKeySysroot];
         NSString *dyld    = [bundle objectForInfoDictionaryKey:kKeyDyld];
         NSString *logbase = [bundle objectForInfoDictionaryKey:kKeyLogBase];
+
+        // 终止时用来识别游离 helper（见 kill_stray_guest_processes）。
+        g_target_path = target;
+        g_binary_path = binary;
 
         if (target.length == 0 || binary.length == 0) {
             report_failure(@"这个外壳没有配置好",
@@ -262,9 +352,17 @@ int main(int argc, const char *argv[]) {
         posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
         posix_spawnattr_setpgroup(&attr, 0);
 
-        signal(SIGTERM, on_terminate);
-        signal(SIGINT, on_terminate);
-        signal(SIGHUP, on_terminate);
+        // 必须用 sigaction 且 sa_flags = 0：signal() 在 macOS/Linux 上等价于带 SA_RESTART，
+        // 那样 waitpid 会被自动重启、永远不返回 EINTR，下面的终止检查就成了死代码
+        // （实测：装了终止处理后 kill -TERM 外壳依然毫无反应）。
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = on_terminate;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGHUP, &sa, NULL);
         signal(SIGPIPE, SIG_IGN);
 
         pid_t pid = 0;
@@ -284,8 +382,13 @@ int main(int argc, const char *argv[]) {
 
         g_child = pid;
         int status = 0;
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-            // 被信号打断就继续等，终止请求由 on_terminate 处理。
+        for (;;) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) break;
+            if (w < 0 && errno == ECHILD) break;
+            // 收到终止请求：走完整的收尾（进程组 + 后代 + 游离 helper），不再继续等。
+            if (g_terminate) { terminate_child(); _exit(0); }
+            usleep(50 * 1000);   // 20 次/秒轮询，即使 SA_RESTART 也能及时响应
         }
         g_child = 0;
 
