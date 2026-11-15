@@ -75,14 +75,13 @@ struct MaclatorInstallerMain {
             }
             let identity = c.identity
             let rt = try tool.run("runtime")
-            let home = FileManager.default.homeDirectoryForCurrentUser
             let destination: URL
             if c.arch == .universal {
                 destination = URL(fileURLWithPath: appsDir ?? "/Applications", isDirectory: true)
                     .appendingPathComponent("\(identity.wrapperFileName).app", isDirectory: true)
             } else {
-                destination = home.appendingPathComponent(
-                    ".maclator/apps/\(identity.wrapperFileName).app", isDirectory: true)
+                destination = InstallerHome.appsDir
+                    .appendingPathComponent("\(identity.wrapperFileName).app", isDirectory: true)
             }
 
             let runner = appsDir.map { InstallRunner(tool: tool, scriptsDir: scriptsDir(),
@@ -103,7 +102,7 @@ struct MaclatorInstallerMain {
             try runner.install(plan: plan, arch: c.arch, identity: identity) { _, text in
                 print("progress: \(text)")
             }
-            print("installed wrapper=\(destination.path)")
+            print("landed=" + destination.path)
             print("runtime_sysroot=\(rt["sysroot"] ?? "")")
             return 0
         } catch {

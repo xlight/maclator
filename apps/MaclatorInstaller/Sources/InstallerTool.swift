@@ -1,7 +1,7 @@
 // installer-tool.sh 的 Swift 封装：子进程调 shell、解析 key=value、锁住出口。
 //
 // 约定与工具保持一致：
-// - 读 `key=value` 行，忽略其它stderr行（D27：--dry-run 的混杂输出同理）
+// - 读 `key=value` 行，忽略其它 stderr 行（D27：--dry-run 的混杂输出同理）
 // - 失败 = 非零退出码 + stderr 原文（安装器的报错就地展示它，D15/D27）
 // - 每个调用都是幂等、无副作用的查询，除非它本来就是写操作
 

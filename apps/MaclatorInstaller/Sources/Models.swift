@@ -1,4 +1,29 @@
-// 已安装应用的一条记录：state.json 里的 entry 落到 Swift 侧的模型。
+/// 安装器自己的家目录（`~/.maclator`）解析。
+///
+/// 必须与 `installer-tool.sh` 的 `state_home()` 一致：
+/// `MACLATOR_INSTALLER_HOME` 整体替换 `$HOME/.maclator`（测试靠它隔离）。
+///
+/// 注意区分两件事：
+/// - **安装器的状态/受管存储**（本类型）→ 认 `MACLATOR_INSTALLER_HOME`；
+/// - **maclator 自己的运行时发现**（`~/.maclator/gpu`、sysroot）→ 工具侧刻意用 `$HOME`，
+///   因为 maclator 自己看的是 `$HOME/.maclator`，不走这个环境变量。
+enum InstallerHome {
+    static var maclatorDir: URL {
+        let env = ProcessInfo.processInfo.environment
+        if let v = env["MACLATOR_INSTALLER_HOME"], !v.isEmpty {
+            return URL(fileURLWithPath: v, isDirectory: true)
+        }
+        // 优先 $HOME：测试会把 HOME 指到临时目录，而 homeDirectoryForCurrentUser 不理会它。
+        let home = env["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path
+        return URL(fileURLWithPath: home, isDirectory: true)
+            .appendingPathComponent(".maclator", isDirectory: true)
+    }
+
+    static var appsDir: URL { maclatorDir.appendingPathComponent("apps", isDirectory: true) }
+    static var logsDir: URL { maclatorDir.appendingPathComponent("logs", isDirectory: true) }
+}
+
+/// 已安装应用的一条记录：state.json 里的 entry 落到 Swift 侧的模型。
 //
 // 字段与 design D12 的表一一对应；badge_state 之外还有 computed 的 runtimeState，
 // 它是安装器每次打开重算出来的“现在”状态（D28 对账用），与 state.json 里记的“上次”区分开。

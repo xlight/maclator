@@ -187,13 +187,12 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     /// 这是后台判断，前台只展示结果；角标文件本身的重绘由 badge-refresh 在后台做。
     /// 体积也在这里算（4.1）：目录扫描不能放在 viewFor 里，那会卡 UI。
     private func assessApps() {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let maclatorHome = InstallerHome.maclatorDir.path
         for i in apps.indices {
-            apps[i].sizeText = Self.sizeText(for: apps[i], home: home)
+            apps[i].sizeText = Self.sizeText(for: apps[i], maclatorHome: maclatorHome)
             guard apps[i].arch == "arm64-only" else { continue }
             guard let rel = apps[i].storePath else { continue }
-            let home = FileManager.default.homeDirectoryForCurrentUser.path
-            let full = (home as NSString).appendingPathComponent(rel)
+            let full = (maclatorHome as NSString).appendingPathComponent(rel)
             guard let f = try? tool.run("badge-state", full),
                   let s = f["state"], !s.isEmpty else {
                 apps[i].liveState = .unknown
@@ -205,14 +204,14 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     }
 
     /// 体积文本：优先取受管存储里的副本，其次取原生安装位置。
-    private static func sizeText(for app: InstalledApp, home: String) -> String {
+    private static func sizeText(for app: InstalledApp, maclatorHome: String) -> String {
         let fm = FileManager.default
         var url: URL?
         if let rel = app.storePath {
             // store_path 是相对 ~/.maclator 的（D12）；兼容可能出现的绝对路径。
             url = rel.hasPrefix("/")
                 ? URL(fileURLWithPath: rel, isDirectory: true)
-                : URL(fileURLWithPath: home).appendingPathComponent(rel, isDirectory: true)
+                : URL(fileURLWithPath: maclatorHome).appendingPathComponent(rel, isDirectory: true)
         } else if let n = app.nativePath {
             url = URL(fileURLWithPath: n, isDirectory: true)
         }
@@ -320,8 +319,8 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
                     apps[i].liveState = .unknown
                 }
                 if let s = apps[i].storePath {
-                    let home = FileManager.default.homeDirectoryForCurrentUser.path
-                    if !fm.fileExists(atPath: (home as NSString).appendingPathComponent(s)) {
+                    let maclatorHome = InstallerHome.maclatorDir.path
+                    if !fm.fileExists(atPath: (maclatorHome as NSString).appendingPathComponent(s)) {
                         apps[i].liveState = .unknown
                     }
                 }
@@ -455,8 +454,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     @objc private func openLogs() {
         guard let app = selectedInstalledApp else {
             // 没选中任何应用时，退回打开目录（仍然是个有意义的入口）。
-            let dir = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".maclator/logs", isDirectory: true)
+            let dir = InstallerHome.logsDir
             NSWorkspace.shared.activateFileViewerSelecting([dir])
             return
         }
@@ -494,8 +492,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
               let base = plist["MaclatorLogBase"] as? String, !base.isEmpty
         else { return nil }
 
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".maclator/logs", isDirectory: true)
+        let dir = InstallerHome.logsDir
         let files = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil))
             ?? [])
             .filter { $0.lastPathComponent.hasPrefix(base + "-") && $0.pathExtension == "log" }
@@ -547,9 +544,9 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     /// 定位：在 Finder 里打开受管存储中该应用所在的位置。
     @objc private func revealSelected() {
         guard let app = selectedInstalledApp else { singleLine.stringValue = "请先在列表里选中一个应用"; return }
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let maclatorHome = InstallerHome.maclatorDir
         if let s = app.storePath {
-            let p = (home.path as NSString).appendingPathComponent(s)
+            let p = (maclatorHome.path as NSString).appendingPathComponent(s)
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)])
         } else if let n = app.nativePath {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: n)])
@@ -575,7 +572,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
                 try? FileManager.default.removeItem(atPath: w)
             }
             if let s = app.storePath {
-                let full = (FileManager.default.homeDirectoryForCurrentUser.path as NSString)
+                let full = (InstallerHome.maclatorDir.path as NSString)
                     .appendingPathComponent(s)
                 try? FileManager.default.removeItem(atPath: full)
             }
@@ -819,8 +816,8 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             return URL(fileURLWithPath: "/Applications")
                 .appendingPathComponent("\(identity.wrapperFileName).app", isDirectory: true)
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        return home.appendingPathComponent(".maclator/apps/\(identity.wrapperFileName).app", isDirectory: true)
+        return InstallerHome.appsDir
+            .appendingPathComponent("\(identity.wrapperFileName).app", isDirectory: true)
     }
 }
 

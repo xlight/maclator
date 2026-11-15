@@ -458,6 +458,26 @@ def suite_state(root):
     r = srun("state-del", "com.nope")
     check("state-del on a missing entry is 4", r.returncode == 4, "exit 4", r.returncode)
 
+    # 同一个 bundle_id 反复 put 必须是“覆盖”，不能堆成多条。
+    # 实测坑：plutil -replace apps.$idx 对 JSON 文件不是替换，而是把新元素插到最前面，
+    # 于是同 id 越写越多，且 state-get 读到的是最旧那条。
+    srun("state-put", "com.k", input=json.dumps(dict(entry, display_name="First")))
+    srun("state-put", "com.m", input=json.dumps(dict(entry, bundle_id="com.m", display_name="M")))
+    r = srun("state-put", "com.k", input=json.dumps(dict(entry, display_name="Second")))
+    entries = json.loads(state.read_text(encoding="utf-8"))["apps"]
+    k_entries = [a for a in entries if a["bundle_id"] == "com.k"]
+    check("state-put replaces an existing entry instead of appending",
+          r.returncode == 0 and len(k_entries) == 1,
+          "1 entry for com.k", [a.get("display_name") for a in entries])
+    check("replacing one entry keeps the other entries",
+          len(entries) == 2 and any(a["bundle_id"] == "com.m" for a in entries),
+          "2 entries incl. com.m", [a["bundle_id"] for a in entries])
+    r = srun("state-get", "com.k")
+    check("state-get returns the newest entry, not the oldest",
+          json.loads(r.stdout).get("display_name") == "Second",
+          "display_name=Second", r.stdout[-120:])
+    srun("state-del", "com.m")
+
     raw = state.read_text(encoding="utf-8")
     state.write_text("this is not json", encoding="utf-8")
     r = srun("state-read")

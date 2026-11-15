@@ -550,7 +550,7 @@ cmd_state_get() {
 # 写入一条记录（按 bundle_id 覆盖或新增）。记录本身从 stdin 读一个 JSON 对象。
 cmd_state_put() {
   [ $# -eq 1 ] || usage
-  local id=$1 json entry f tmp idx n got
+  local id=$1 json entry f tmp n got kept i eid e
   json=$(cat)
   [ -n "$json" ] || die "state-put needs a JSON object on stdin"
 
@@ -570,14 +570,25 @@ cmd_state_put() {
 
   tmp=$(mktemp "$f.tmp.XXXXXX") || { rm -f "$entry"; lock_release; die "cannot create a temp file next to $f"; }
   cp "$f" "$tmp" || { rm -f "$entry" "$tmp"; lock_release; die "cannot copy the state file"; }
-  if idx=$(state_index_of "$tmp" "$id"); then
-    plutil -replace "apps.$idx" -json "$json" "$tmp" >/dev/null 2>&1 || {
-      rm -f "$entry" "$tmp"; lock_release; die "cannot replace apps.$idx"; }
-  else
-    n=$(state_count "$tmp")
-    plutil -insert "apps.$n" -json "$json" "$tmp" >/dev/null 2>&1 || {
-      rm -f "$entry" "$tmp"; lock_release; die "cannot append to apps"; }
-  fi
+
+  # 整表重写，**不能**用 plutil -replace apps.$idx：实测那个写法对 JSON 文件不是替换，
+  # 而是把新元素插到数组最前面（旧元素整体后移）。结果是同一个 bundle_id 反复 put
+  # 会堆出多条记录，且 state-get 拿到的是最旧那条。改成把同 id 以外的 entry 原样取出，
+  # 拼上新的，再整体替换 apps（替换整个键而不是数组下标，行为才是“覆盖”）。
+  n=$(state_count "$tmp")
+  kept=''; i=0
+  while [ "$i" -lt "$n" ]; do
+    eid=$(plutil -extract "apps.$i.bundle_id" raw -o - "$tmp" 2>/dev/null) || eid=''
+    if [ "$eid" != "$id" ]; then
+      e=$(plutil -extract "apps.$i" json -o - "$tmp" 2>/dev/null) && {
+        if [ -n "$kept" ]; then kept="$kept,$e"; else kept="$e"; fi
+      }
+    fi
+    i=$((i + 1))
+  done
+  [ -n "$kept" ] && kept="$kept,"
+  plutil -replace apps -json "[$kept$json]" "$tmp" >/dev/null 2>&1 || {
+    rm -f "$entry" "$tmp"; lock_release; die "cannot rewrite the apps array"; }
   rm -f "$entry"
 
   # 先校验临时文件，再 rename：rename 是原子的，所以不会出现半个 JSON（D12）。
