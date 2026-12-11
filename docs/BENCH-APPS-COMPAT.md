@@ -36,3 +36,7 @@
   - 非 chromium（rg）：0 个 angle flag（正确不注入）✅
 - **chromium.app 实际 GUI 启动**：maclator 存活，Chromium 主进程 + Helper + network_service + password_store 均初始化（说明 arm64→x86 翻译下 Chromium 能真正跑起来）；完整窗口渲染仍依赖 GPU 桥在子进程中可用（观察到 Helper 子进程报 `libmclmetal.dylib not found`，属 GPU 桥子进程注入后续项，非 1.3 本身）。
 - 结论：**1.3 ANGLE-Metal 注入逻辑正确、按预期对 chromium 家族生效**。
+
+## 收尾（2026-12-12 补）
+- 将 GPU 桥装入 `~/.maclator/gpu/`（libmclbridge/libmclmetal）后，chromium Helper 子进程 **0 次** `libmclmetal.dylib not found`；chromium.app 在 maclator 下持续运行（主进程+Helper+network+password 初始化）。完整 GUI 窗口交互渲染属 GPU 桥深调（翻译极慢+GPU 子进程），超出"测 1.3/1.4 分析"范围，列为后续。
+- `zcode/repacked/ZCode.zip`（340MB）内含 `ZCode.app`，为 **x64 electron-repack 产物**——属 electron-repack 场景、非 arm64 模拟目标，故不计入模拟冒烟（后续可单独验证 repack 产物）。
