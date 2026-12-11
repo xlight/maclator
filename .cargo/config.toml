@@ -1,0 +1,11 @@
+# maclator runs arm64 guests whose images are mapped at fixed addresses
+# (0x100000000 for the main image, 0x400000000 for dylibs, 0x600000000 for the
+# dyld shared cache). A position-independent maclator itself can land on one of
+# those ranges and then be overwritten by a guest MAP_FIXED mapping (observed as
+# SIGBUS inside the JIT translator / workqueue). Pin the host binary to a fixed
+# high base, far above every guest range.
+[target.x86_64-apple-darwin]
+rustflags = [
+  "-C", "link-arg=-Wl,-no_pie",
+  "-C", "link-arg=-Wl,-image_base,0x2000000000",
+]
