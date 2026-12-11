@@ -1,0 +1,5 @@
+[toolchain]
+# rebuild-on-base-jit: pin toolchain so golden instruction-count/bench baselines are reproducible.
+# Tested on this host with rustc 1.100.1 (20ddd0171 2026-11-25); "stable" resolves to it here.
+# For strict CI reproducibility where a pinned toolchain is installed, set channel = "1.100.1".
+channel = "stable"
