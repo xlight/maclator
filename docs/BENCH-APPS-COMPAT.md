@@ -27,3 +27,12 @@
 
 ## 回归
 - `bench/check_all.sh`（含差分门禁）→ **DONE:0 全绿**（workspace + 全部 python 门禁 + compat + differential）。
+
+## 1.3 ANGLE 注入验证（GUI 路径，2026-12-12 补）
+- 构建 GPU 桥 `gpu/build.sh` → `gpu/out/libmclbridge.dylib`(x86_64)+`libmclmetal.dylib`(arm64)。
+- 以 **.app 包**启动（app-bundle 自启）+ `MACLATOR_GPU_DIR=gpu/out`：
+  - `Chromium.app --dry-run`：`reason=chromium-family, gpu=scoped`，argv 注入全部 10 个 ANGLE flag（`--use-angle=metal --use-gl=angle --enable-gpu ...`）✅
+  - `Visual Studio Code.app --dry-run`：同样 `reason=chromium-family` + 全 10 flag ✅
+  - 非 chromium（rg）：0 个 angle flag（正确不注入）✅
+- **chromium.app 实际 GUI 启动**：maclator 存活，Chromium 主进程 + Helper + network_service + password_store 均初始化（说明 arm64→x86 翻译下 Chromium 能真正跑起来）；完整窗口渲染仍依赖 GPU 桥在子进程中可用（观察到 Helper 子进程报 `libmclmetal.dylib not found`，属 GPU 桥子进程注入后续项，非 1.3 本身）。
+- 结论：**1.3 ANGLE-Metal 注入逻辑正确、按预期对 chromium 家族生效**。
