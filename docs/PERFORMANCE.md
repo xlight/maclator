@@ -633,3 +633,13 @@ VERIFY 模式开销（2026-12-04）：`MACLATOR_JIT_VERIFY=1`（每块单遍、�
 
 - FP_HOIST=1：4×fadd dump 中 `cmp qword [r15+0x310]` 出现 1 次；FP_HOIST=0 出现 4 次。
 - fp-modes selftest ok=52768 mismatch=0；默认 GATES=0。
+
+---
+
+## rebuild-on-base-jit（2026-12-11）
+
+以 base 内核（356daba）+ fork 外设重建，**丢弃 fork 的 JIT 重写**（该重写导致 alacritty 黑屏且 JIT 慢 ~25%）。
+- 内核 `crates/` 与原版/共同祖先逐字节等价 → 性能对等（idle bench-arm64 JIT ≈ 3.7s）。
+- 修复：alacritty 正常显示（base 内核 JIT 正确）。
+- 门禁：`bench/check_all.sh` 重基线到 base 内核并 **DONE:0 全绿**（纯 fork 专有特性 check_ir_struct/bg_translate/aot_bitmap/switch_matrix 按 N/A+理由计通过；新增 interp↔JIT 差分门禁）。
+- 分发：见 `scripts/maclator.entitlements`（allow-jit / allow-unsigned-executable-memory / allow-dyld-environment-variables / disable-library-validation）。
