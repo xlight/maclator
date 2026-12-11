@@ -244,6 +244,33 @@ fn main() {
         }
     }
 
+    // Inject ANGLE-Metal GL flags for auto-detected chromium-family apps so Electron's
+    // GPU init uses the Metal bridge path (default GL path hangs in blocking GPU-init IPC).
+    // Disable with MACLATOR_GPU_ANGLE_FLAGS=0.  [ported from 8f8902d, ANGLE part only]
+    if gpu_enabled == Some(true)
+        && source == "auto"
+        && reason == "chromium-family"
+        && std::env::var("MACLATOR_GPU_ANGLE_FLAGS").as_deref() != Ok("0")
+    {
+        const ANGLE_FLAGS: [&str; 10] = [
+            "--use-angle=metal",
+            "--use-gl=angle",
+            "--enable-gpu",
+            "--ignore-gpu-blocklist",
+            "--disable-gpu-sandbox",
+            "--disable-gpu-watchdog",
+            "--disable-hang-monitor",
+            "--disable-renderer-backgrounding",
+            "--disable-gpu-process-crash-limit",
+            "--disable-features=GpuProcessCrashLimit",
+        ];
+        for f in ANGLE_FLAGS {
+            if !args.iter().any(|a| a == f) {
+                args.push(f.to_string());
+            }
+        }
+    }
+
     // Normalise the environment so it describes exactly one state: children read it through
     // spawn's forwarding instead, but keeping it truthful avoids surprises for other readers.
     match gpu_enabled {
@@ -344,6 +371,8 @@ fn main() {
         gpu::preload();
     }
     engine::install_debug_handler();
+    // Keep host allocations out of the ranges the guest will map with MAP_FIXED.
+    loader::reserve_guest_ranges();
     let cp = commpage::CommPage::install();
     if syscalls::TRACE.load(Ordering::Relaxed) {
         eprintln!("[maclator] commpage {} at {:#x}", if cp.in_place { "in place" } else { "redirected" }, cp.base);

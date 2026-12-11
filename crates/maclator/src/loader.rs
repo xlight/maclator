@@ -87,6 +87,28 @@ fn file_ids(path: &str) -> (u64, u64) {
     (st.st_dev as u64, st.st_ino)
 }
 
+/// Reserve guest address ranges so host heap allocations do not land where the loader/
+/// dyld shared-cache will later MAP_FIXED (which would silently clobber them).
+pub fn reserve_guest_ranges() {
+    const VM_FLAGS_FIXED: i32 = 0;
+    const VM_PROT_NONE: i32 = 0;
+    extern "C" {
+        fn mach_task_self() -> u32;
+        fn mach_vm_allocate(task: u32, address: *mut u64, size: u64, flags: i32) -> i32;
+        fn mach_vm_protect(task: u32, address: u64, size: u64, set_maximum: i32, new_protection: i32) -> i32;
+    }
+    for (lo, hi) in [(0x4_0000_0000u64, 0x5_0000_0000u64), (0x6_0000_0000, 0x7_0000_0000)] {
+        let mut addr = lo;
+        let size = hi - lo;
+        let kr = unsafe { mach_vm_allocate(mach_task_self(), &mut addr, size, VM_FLAGS_FIXED) };
+        if kr == 0 {
+            unsafe { mach_vm_protect(mach_task_self(), addr, size, 0, VM_PROT_NONE); }
+        } else if std::env::var_os("MACLATOR_STATS").is_some() {
+            eprintln!("[maclator] guest range {lo:#x}..{hi:#x} not reserved (kr={kr})");
+        }
+    }
+}
+
 pub fn load(exe: &str, dyld_path: &str, argv: &[String], envp: &[String]) -> std::io::Result<(Loaded, Box<Cpu>)> {
     let main_m = MachO::open_arm64(exe, false)?;
     if main_m.filetype != crate::macho::MH_EXECUTE {
