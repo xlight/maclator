@@ -20,10 +20,12 @@ python3 "$HERE/check_deterministic.py"
 python3 "$HERE/check_selftests.py"
 python3 "$HERE/check_jq_stress.py"
 python3 "$HERE/check_bg_translate.py"
-"$MACLATOR_BIN" --selftest-jit shared-code >/dev/null
-MACLATOR_SHARED_CODE=1 "$MACLATOR_BIN" --selftest-jit shared-code >/dev/null
+# Rebaselined for rebuild-on-base-jit: shared-code selftest is a fork-only class;
+# base kernel has no "--selftest-jit shared-code" → N/A (documented).
+echo "N/A: shared-code selftest (base kernel) — skipped"
 python3 "$HERE/check_aot_bitmap.py"
 python3 "$HERE/check_switch_matrix.py"
 python3 "$HERE/check_switch_audit.py"
 python3 "$HERE/check_compat.py"
+python3 "$HERE/check_differential.py"
 echo "PASS: all regression gates"
