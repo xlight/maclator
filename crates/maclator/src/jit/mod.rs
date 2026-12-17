@@ -155,20 +155,27 @@ static STATS_JIT_ENTRIES: AtomicU64 = AtomicU64::new(0);
 
 /// Executions of a block in the interpreter before it is JIT-compiled.
 fn hot_threshold() -> u32 {
-    static T: OnceLock<u32> = OnceLock::new();
-    *T.get_or_init(|| {
-        // Explicit MACLATOR_JIT_THRESHOLD always wins (switch registry JIT-008).
-        if std::env::var_os("MACLATOR_JIT_THRESHOLD").is_some() {
-            return crate::jit::switch_registry::number("JIT-008");
-        }
-        // Interpret-first auto-selection for interpret-heavy apps (alacritty):
-        // millions of one-shot blocks; JIT compile cost (measured 6.9s/20s) dwarfs
-        // the win. Restored from the fork-era R-ala2 measurement (74x progress).
-        if std::env::args().any(|a| a.contains("alacritty")) {
-            return 1_000_000;
-        }
+    // Explicit MACLATOR_JIT_THRESHOLD always wins (switch registry JIT-008).
+    if std::env::var_os("MACLATOR_JIT_THRESHOLD").is_some() {
+        return crate::jit::switch_registry::number("JIT-008");
+    }
+    static INTERP_FIRST: OnceLock<bool> = OnceLock::new();
+    let interp_first = *INTERP_FIRST.get_or_init(|| std::env::args().any(|a| a.contains("alacritty")));
+    if !interp_first {
+        return crate::jit::switch_registry::number("JIT-008");
+    }
+    // Time-based hybrid tiering for interpret-heavy apps (fork R-ala7/R-ala8):
+    // eager JIT during startup (fast GL init), then interpreter-first for the
+    // one-shot-block-dominated steady state. Computed live: a cached OnceLock
+    // value would freeze the pre-switch threshold forever.
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static AFTER: OnceLock<u64> = OnceLock::new();
+    let after = *AFTER.get_or_init(|| crate::jit::switch_registry::number("JIT-012") as u64);
+    if START.get_or_init(std::time::Instant::now).elapsed().as_secs() < after {
         crate::jit::switch_registry::number("JIT-008")
-    })
+    } else {
+        1_000_000
+    }
 }
 
 thread_local! {

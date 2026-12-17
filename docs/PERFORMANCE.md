@@ -18,6 +18,7 @@
 | JIT-009 | MACLATOR_JIT_VERIFY | presence | off | yes | 13 | verify mode: no internal jumps (presence-only, even =0 means on) |
 | JIT-010 | MACLATOR_JIT_DISABLE | list | (empty) | yes | 14 | route instruction classes to the interpreter (dpimm/branch/ldst/dpreg/...) |
 | JIT-011 | MACLATOR_JIT_OBJC_FASTPATH | bool | on | yes | 12 | inline objc_msgSend method-cache probe (disable with =0) |
+| JIT-012 | MACLATOR_JIT_INTERP_AFTER_SECS | numeric | 10 | no | - | alacritty-style hybrid tiering: seconds of eager JIT before interpreter-first |
 
 `affects_codegen` 的开关进入 AOT 缓存键 `aot::flags_word()`（bit 0/4 为 commpage/native_pair 的派生布尔）；任何漂移由 `bench/check_jit_switch_audit.py` 抓。
 
