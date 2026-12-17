@@ -18,6 +18,13 @@ pub fn add_image(start: u64, end: u64, name: &str) {
     IMAGES.lock().unwrap().push(Img { start, end, name: name.to_string() });
 }
 
+/// Find a loaded image by short name (e.g. "libobjc.A.dylib") -> (start, end).
+pub fn find_image(name: &str) -> Option<(u64, u64)> {
+    load_cache_images();
+    let v = IMAGES.lock().unwrap();
+    v.iter().find(|i| i.name == name).map(|i| (i.start, i.end))
+}
+
 fn load_cache_images() {
     let mut done = CACHE_IMAGES_LOADED.lock().unwrap();
     if *done {

@@ -3,66 +3,37 @@
 
 Usage:
   MACLATOR_BIN=... python3 bench/switch_matrix.py --list
-  MACLATOR_BIN=... python3 bench/switch_matrix.py --only MACLATOR_JIT_DST
+  MACLATOR_BIN=... python3 bench/switch_matrix.py --only <SWITCH_ENV>
   MACLATOR_BIN=... python3 bench/switch_matrix.py --full
 """
-import argparse, glob, os, re, subprocess, sys
+import argparse, glob, json, os, re, subprocess, sys
 
 BIN = os.environ.get("MACLATOR_BIN", "../target/release/maclator")
 IMG = os.environ.get("MACLATOR_IMG", "/tmp/mcl-probe/bench-arm64")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-SWITCHES = {
-    "MACLATOR_JIT_DEFERRED_FLAGS": "0",
-    "MACLATOR_JIT_WRITE_BACK": "0",
-    "MACLATOR_JIT_TBI_MASK": "0",
-    "MACLATOR_JIT_RAS": "1",
-    "MACLATOR_JIT_NAN_SCALAR": "0",
-    "MACLATOR_JIT_NAN_VECTOR": "0",
-    "MACLATOR_JIT_MEMFORWARD": "0",
-    "MACLATOR_JIT_SHA": "off",
-    "MACLATOR_JIT_FMA": "0",
-    "MACLATOR_LIBFWD": "0",
-    "MACLATOR_JIT_THRESHOLD": "1",
-    "MACLATOR_AOT_FULL": "1",
-    "MACLATOR_JIT_PACKED_FLAGS": "0",
-    "MACLATOR_JIT_LOOP_CACHE": "0",
-    "MACLATOR_JIT_REGISTER_BUDGET": "0",
-    "MACLATOR_JIT_BUDGET_COLD": "0",
-    "MACLATOR_JIT_OPERANDS": "0",
-    "MACLATOR_JIT_CSEL_CHAIN": "0",
-    "MACLATOR_JIT_IR": "1",
-    "MACLATOR_JIT_IR_E": "1",
-    "MACLATOR_JIT_IR_LOOPCACHE": "1",
-    "MACLATOR_JIT_LAZY_CC": "1",
-    "MACLATOR_JIT_PROFILE": "interp-first",
-    "MACLATOR_JIT_INTERP_AFTER_SECS": "10",
-    "MACLATOR_JIT_IR_FALLBACK": "1",
-    "MACLATOR_JIT_IR_SEM": "1",
-    "MACLATOR_JIT_IR_WB": "1",
-    "MACLATOR_JIT_CC_OP": "1",
-    "MACLATOR_JIT_DST": "0",
-    "MACLATOR_JIT_VREG": "0",
-    "MACLATOR_JIT_FP_HOIST": "0",
-    "MACLATOR_JIT_CALLRET": "1",
-    "MACLATOR_JIT_SUPERBLOCK": "1",
-    "MACLATOR_JIT_FORWARD_GAP": "0",
-    "MACLATOR_JIT_CLONE": "1",
-    "MACLATOR_JIT_AOT_CHAIN": "1",
-    "MACLATOR_JIT_IR_LOWER": "1",
-    "MACLATOR_JIT_SUPERBLOCK_BOTH": "1",
-    "MACLATOR_JIT_SUPERBLOCK_B": "1",
-    "MACLATOR_JIT_B_GAP": "512",
-    "MACLATOR_JIT_HANDOFF": "1",
-    "MACLATOR_JIT_FALLTHROUGH": "0",
-    "MACLATOR_JIT_ATOMIC_COLD": "0",
-    "MACLATOR_JIT_EXIT_BUDGET": "0",
-    "MACLATOR_JIT_LAZY_FLAGS": "0",
-    "MACLATOR_JIT_SAFEFLAGS": "0",
-    "MACLATOR_BG_TRANSLATE": "1",
-    "MACLATOR_SHARED_CODE": "1",
-    "MACLATOR_TRANSLATE_SHARDS": "1",
-}
+def _load_switches():
+    """Derive the A/B matrix from `maclator --list-jit-switches --json` (single source of truth).
+
+    Replaces the stale fork-era hardcoded switch dict. A "flip" value is the value that
+    differs from each switch default.
+    """
+    try:
+        out = subprocess.check_output([BIN, "--list-jit-switches", "--json"], text=True)
+        data = json.loads(out)
+    except Exception as e:
+        print(f"switch-matrix: cannot read --list-jit-switches from {BIN}: {e}", file=sys.stderr)
+        return {}
+    sw = {}
+    for s in data:
+        if s["kind"] == "bool":
+            sw[s["env"]] = "0" if s["default"] == "on" else "1"
+        elif s["kind"] in ("presence", "numeric"):
+            sw[s["env"]] = "1"
+        # list kind (e.g. MACLATOR_JIT_DISABLE) has no single flip value
+    return sw
+
+SWITCHES = _load_switches()
 
 def sysroot():
     roots = sorted(glob.glob(os.path.expanduser("~/maclator-sysroot/*/")))

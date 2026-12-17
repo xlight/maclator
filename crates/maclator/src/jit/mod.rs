@@ -3,6 +3,9 @@
 
 pub mod signal_budget_selftest;
 pub mod emit;
+pub mod switch_registry;
+pub mod export;
+pub mod objc_fastpath;
 pub mod selftest;
 pub mod fp_mode_selftest;
 pub mod loop_selftest;
@@ -153,7 +156,7 @@ static STATS_JIT_ENTRIES: AtomicU64 = AtomicU64::new(0);
 /// Executions of a block in the interpreter before it is JIT-compiled.
 fn hot_threshold() -> u32 {
     static T: OnceLock<u32> = OnceLock::new();
-    *T.get_or_init(|| std::env::var("MACLATOR_JIT_THRESHOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(24))
+    *T.get_or_init(|| crate::jit::switch_registry::number("JIT-008"))
 }
 
 thread_local! {
@@ -286,9 +289,9 @@ pub fn guest_reader() -> impl Fn(u64) -> Option<u32> {
 
 // ---------------- translation ----------------
 
-fn verify_mode() -> bool {
+pub(crate) fn verify_mode() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("MACLATOR_JIT_VERIFY").is_some())
+    *V.get_or_init(|| crate::jit::switch_registry::enabled("JIT-009"))
 }
 
 fn emit_unit(pc: u64, slot_padding: usize) -> Unit {
@@ -298,6 +301,9 @@ fn emit_unit(pc: u64, slot_padding: usize) -> Unit {
     let l = u.a.create_label();
     u.labels.insert(pc, l);
     let read = guest_reader();
+    if crate::jit::objc_fastpath::should_probe(pc, &read) {
+        crate::jit::objc_fastpath::emit_probe(&mut u, pc);
+    }
     emit::emit_block(&mut u, pc, &read);
     u.finish();
     u

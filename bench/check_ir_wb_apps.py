@@ -1,6 +1,6 @@
 import os,subprocess,glob,sys
 root=os.getcwd(); b=os.path.join(root,'target/release/maclator')
-c=glob.glob(os.path.expanduser('~/maclator-sysroot/*/')); s=c[0].rstrip('/') if c else ''
+c=sorted(glob.glob(os.path.expanduser('~/maclator-sysroot/*/'))); s=c[0].rstrip('/') if c else ''
 checks=[('bench/apps/cli/bin/rg',['--version'],'ripgrep'),('bench/apps/cli/bin/fd',['--version'],'fd'),('bench/apps/cli/bin/jq',['--version'],'jq'),('bench/apps/chromium/Chromium.app/Contents/MacOS/Chromium',['--version'],'Chromium'),('bench/apps/codex-arm64/ChatGPT.app/Contents/MacOS/ChatGPT',['--version'],'26.')]
 e=dict(os.environ,MACLATOR_JIT_IR='1',MACLATOR_JIT_IR_E='1',MACLATOR_JIT_IR_WB='1')
 for p,a,n in checks:

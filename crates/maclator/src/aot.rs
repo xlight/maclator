@@ -23,7 +23,7 @@ use std::sync::Mutex;
 
 const MAGIC: &[u8; 8] = b"MCLAOT04";
 /// Bump when the translator's output changes.
-const TRANSLATOR_VERSION: u32 = 25;
+const TRANSLATOR_VERSION: u32 = 26;
 
 #[derive(Clone)]
 struct Image {
@@ -75,14 +75,11 @@ fn fnv(parts: &[&[u8]]) -> String {
 }
 
 fn flags_word() -> u32 {
-    crate::jit::commpage_checks() as u32 | ((crate::jit::emit::native_fma() as u32) << 1)
-        | ((crate::jit::emit::direct_operands() as u32) << 2)
-        | ((crate::jit::emit::loop_cache() as u32) << 3)
+    // Derived from the JIT switch registry (jit-switch-registry change): one bit
+    // per affects_codegen switch; bits 0 and 4 are non-switch derived booleans.
+    crate::jit::commpage_checks() as u32
         | ((maclator_core::mem::native_pair_atomic() as u32) << 4)
-        | ((crate::jit::emit::register_budget() as u32) << 5)
-        | ((crate::jit::emit::cold_budget() as u32) << 7)
-        | ((crate::jit::emit::csel_chain() as u32) << 8)
-        | ((crate::jit::emit::packed_flags() as u32) << 11)
+        | crate::jit::switch_registry::codegen_flags()
 }
 
 /// Register the main executable (mapped at a fixed address).

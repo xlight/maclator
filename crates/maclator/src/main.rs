@@ -38,6 +38,7 @@ fn usage() -> ! {
     eprintln!("  --gpu-process  same as --gpu --gpu-only --type=gpu-process");
     eprintln!("  --no-gpu        never load the GPU bridge (overrides automatic detection)");
     eprintln!("  --print-plan    print the resolved launch plan to stderr, then run");
+    eprintln!("  --list-jit-switches [--json]  list the JIT optimization switches and exit");
     eprintln!("  --dry-run       print the resolved launch plan to stderr and exit");
     std::process::exit(2);
 }
@@ -98,6 +99,13 @@ fn main() {
             "--print-plan" => {
                 print_plan = true;
                 args.remove(0);
+            }
+            "--list-jit-switches" => {
+                args.remove(0);
+                let json = args.first().map(|s| s.as_str() == "--json").unwrap_or(false);
+                if json { args.remove(0); }
+                if json { println!("{}", jit::switch_registry::json()); } else { print!("{}", jit::switch_registry::text()); }
+                std::process::exit(0);
             }
             "--dry-run" => {
                 dry_run = true;

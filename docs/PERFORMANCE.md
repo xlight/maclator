@@ -1,5 +1,28 @@
 # 性能测量与历史数据
 
+## JIT 优化开关（注册表，--list-jit-switches 生成）
+
+> 本节为 rebuild-on-base-jit 内核的真实开关表（来自 `jit::switch_registry::JIT_SWITCHES`）。
+> 全文早先的 fork 期历史段落中已不存在的开关名已统一改记为 `FORK_JIT_*`（仅历史记录，非本内核开关）。
+
+| id | env | kind | default | affects_codegen | bit | 说明 |
+|---|---|---|---|---|---|---|
+| JIT-001 | MACLATOR_JIT_REGISTER_BUDGET | bool | on | yes | 5 | keep the chained execution budget in r14 instead of Cpu memory |
+| JIT-002 | MACLATOR_JIT_BUDGET_COLD | bool | on | yes | 7 | keep budget-exhaustion exits out of the common block-entry path |
+| JIT-003 | MACLATOR_JIT_FMA | bool | on | yes | 1 | native FMA (also requires AVX+FMA on the host CPU) |
+| JIT-004 | MACLATOR_JIT_OPERANDS | bool | on | yes | 2 | read non-destructive operands directly from the register cache |
+| JIT-005 | MACLATOR_JIT_CSEL_CHAIN | bool | on | yes | 8 | chain consecutive native conditional selects on the producer flags |
+| JIT-006 | MACLATOR_JIT_PACKED_FLAGS | bool | on | yes | 11 | write NZCV with two word stores (packed) instead of four byte stores |
+| JIT-007 | MACLATOR_JIT_LOOP_CACHE | bool | on | yes | 3 | plan a direct self-loop with pinned register mappings |
+| JIT-008 | MACLATOR_JIT_THRESHOLD | numeric | 24 | no | - | interpreter executions before a block is JIT-compiled |
+| JIT-009 | MACLATOR_JIT_VERIFY | presence | off | yes | 13 | verify mode: no internal jumps (presence-only, even =0 means on) |
+| JIT-010 | MACLATOR_JIT_DISABLE | list | (empty) | yes | 14 | route instruction classes to the interpreter (dpimm/branch/ldst/dpreg/...) |
+| JIT-011 | MACLATOR_JIT_OBJC_FASTPATH | bool | on | yes | 12 | inline objc_msgSend method-cache probe (disable with =0) |
+
+`affects_codegen` 的开关进入 AOT 缓存键 `aot::flags_word()`（bit 0/4 为 commpage/native_pair 的派生布尔）；任何漂移由 `bench/check_jit_switch_audit.py` 抓。
+
+社区来源：开关纪律借鉴 x86sim（linux/arm64jit/objc.cpp 的 objc 内联 probe；Speed N 编号 + X86SIM_A64_* kill switch；AOT 缓存键含 codegen/flags/placement）。同赛道 hao-runtime（MIT，arm64e macOS→Intel）的 native bridge 是长期方向（另立 change）；env 开关的规模模式见 Box64（117 个 BOX64_*）/FEX-Emu；AOT 版本化参考 Rosetta 2/Ryujinx PPTC。
+
 本机一条命令即可测量；历史数字保留但**不是当前基线**（环境不同，不可比）。
 
 ## 怎么跑
@@ -101,7 +124,7 @@ Chromium 配置实验（当时）：默认 13 进程 / 5.4–6.7s；加 `--rende
 `cold_bytes=435015`（热占比 54.6%）、`inflation=33.16`、`inflation_total=60.74`、
 `host_insn_static=122135`、`host_insn_per_guest=7.74`；`TOTAL` 中位数 2845ms / 原生 **1.99x**，
 本机噪声底 CV 12.9%，`--fail-on-regression` 无退化项。
-- **运行时计数默认关闭**：`MACLATOR_JIT_COUNTS=1` 才把 `insns_executed` 与 per-kernel 桶的
+- **运行时计数默认关闭**：`FORK_JIT_COUNTS=1` 才把 `insns_executed` 与 per-kernel 桶的
   累加指令编进生成码。关闭时 stats 输出 `counters=off` 且 `dyn_instr_inflation=n/a`；
   此时 `insns_executed` 只剩冷解释块，派生膨胀率不可用。
   膨胀率是代码属性，判定退化时**不经过 CV 噪声门**（阈值 3%），而 median_ms 仍走
@@ -227,7 +250,7 @@ arm64 应用快照，运行约 30 秒（Chromium/VS Code 均为 `about:blank` �
 
 基线已写入 `bench/baseline/40f7f9cea64e-idle.json`（未入库）。
 
-**优化状态（Round 1 实测修订）**：D1 度量基座完成；D2 已接线；**D4 掩码条件化未接线**（`clean` 恒为 false、无开关）；D6 默认仍为精确模式（`MACLATOR_JIT_NAN_*=0` 才走快路径，matmul 实测无收益）；D3 写回代码已实现且默认开，但**默认 AOT 命中组合实测会产出错误结果/段错误**，修复前不可视为完成（见文末）；D5 RAS 默认关，且命中不弹栈/无 epoch，此前"无收益"结论受此影响；D7 memcpy 转发**已实现**，memops 实测约 5.4x（见下节）。
+**优化状态（Round 1 实测修订）**：D1 度量基座完成；D2 已接线；**D4 掩码条件化未接线**（`clean` 恒为 false、无开关）；D6 默认仍为精确模式（`FORK_JIT_NAN_*=0` 才走快路径，matmul 实测无收益）；D3 写回代码已实现且默认开，但**默认 AOT 命中组合实测会产出错误结果/段错误**，修复前不可视为完成（见文末）；D5 RAS 默认关，且命中不弹栈/无 epoch，此前"无收益"结论受此影响；D7 memcpy 转发**已实现**，memops 实测约 5.4x（见下节）。
 
 
 ## D7 memcpy 转发实测（task 8.5）
@@ -251,13 +274,13 @@ arm64 应用快照，运行约 30 秒（Chromium/VS Code 均为 `about:blank` �
 
 | 开关 | 正确性 | 性能（相对默认） | host_bytes |
 |---|---|---|---|
-| `MACLATOR_JIT_DEFERRED_FLAGS=0`（D2） | selftest 全绿 | TOTAL **-0%**（2792 vs 2799）；`memops` +5%、其余 ≤2%；`DEAD_FLAG_SKIPS=0`、`candidates=409` | ≈0 |
-| `MACLATOR_JIT_WRITE_BACK=0`（D3） | selftest 全绿；AOT 崩溃已修复 | TOTAL **-1%**（2762 vs 2799）；`matmul` **+4%**、`fib` -7%、`qsort` -2%、`sieve` -4% | `matmul` 4544→4656 (+2.5%)；`fib` 1707→1684 (-1.3%) |
-| `MACLATOR_JIT_TBI_MASK=0`（D4） | `--selftest-jit tbi` 双模式通过 | TOTAL **-0%**（2793 vs 2799）；`list` -1%、`matmul` -1%；`memops`/`sieve` host_bytes 不变 | SP 相对访存少 2 条 |
-| `MACLATOR_JIT_RAS=1`（D5） | selftest 全绿；弹栈/epoch/布局/AOT 已修复 | TOTAL **-0%**（2789 vs 2799）；`fib` +3%（无收益，默认关成立） | `fib` 1707→1818 (**+6.5%**)，TOTAL +2.9% |
-| `MACLATOR_JIT_NAN_SCALAR=0`/`VECTOR=0`（D6） | fp-modes/fma 全绿 | TOTAL **-1%**（2771 vs 2799）；`matmul` -1%（走 FMLA，不付守卫） | **完全相同**（972016） |
-| `MACLATOR_JIT_MEMFORWARD=0`（D7） | 12 组功能输出一致 | `memops` 96→**550ms（+473%）**，TOTAL **+17%**；guest 指令数 +19% | +1.5% |
-| `MACLATOR_JIT_SHA=off`/`=ni`（D8） | 功能输出一致 | TOTAL +2% / 0%（bench 不触发 SHA；`ni` 仍走软件 helper） | +1% / 0% |
+| `FORK_JIT_DEFERRED_FLAGS=0`（D2） | selftest 全绿 | TOTAL **-0%**（2792 vs 2799）；`memops` +5%、其余 ≤2%；`DEAD_FLAG_SKIPS=0`、`candidates=409` | ≈0 |
+| `FORK_JIT_WRITE_BACK=0`（D3） | selftest 全绿；AOT 崩溃已修复 | TOTAL **-1%**（2762 vs 2799）；`matmul` **+4%**、`fib` -7%、`qsort` -2%、`sieve` -4% | `matmul` 4544→4656 (+2.5%)；`fib` 1707→1684 (-1.3%) |
+| `FORK_JIT_TBI_MASK=0`（D4） | `--selftest-jit tbi` 双模式通过 | TOTAL **-0%**（2793 vs 2799）；`list` -1%、`matmul` -1%；`memops`/`sieve` host_bytes 不变 | SP 相对访存少 2 条 |
+| `FORK_JIT_RAS=1`（D5） | selftest 全绿；弹栈/epoch/布局/AOT 已修复 | TOTAL **-0%**（2789 vs 2799）；`fib` +3%（无收益，默认关成立） | `fib` 1707→1818 (**+6.5%**)，TOTAL +2.9% |
+| `FORK_JIT_NAN_SCALAR=0`/`VECTOR=0`（D6） | fp-modes/fma 全绿 | TOTAL **-1%**（2771 vs 2799）；`matmul` -1%（走 FMLA，不付守卫） | **完全相同**（972016） |
+| `FORK_JIT_MEMFORWARD=0`（D7） | 12 组功能输出一致 | `memops` 96→**550ms（+473%）**，TOTAL **+17%**；guest 指令数 +19% | +1.5% |
+| `FORK_JIT_SHA=off`/`=ni`（D8） | 功能输出一致 | TOTAL +2% / 0%（bench 不触发 SHA；`ni` 仍走软件 helper） | +1% / 0% |
 | `MACLATOR_JIT_FMA=0`（既有） | fma selftest 全绿 | `matmul` 139→**686ms（+393%）**，TOTAL **+19.5%**（本 bench 最大单点） | `matmul` -6.2% |
 | `MACLATOR_JIT_PACKED_FLAGS=0`（既有） | cselchain 全绿 | TOTAL -3%（sieve -12%、matmul -4%） | +0.5% |
 | `MACLATOR_JIT_LOOP_CACHE=0`（既有） | loopcache 全绿 | `crc32` **+29%**、TOTAL +9% | ≈0 |
@@ -266,13 +289,13 @@ arm64 应用快照，运行约 30 秒（Chromium/VS Code 均为 `about:blank` �
 
 | 开关 | 默认 | 作用 |
 |---|---|---|
-| `MACLATOR_JIT_DEFERRED_FLAGS` | 开 | 死条件码不写内存（`=0` 关闭） |
-| `MACLATOR_JIT_WRITE_BACK` | 开 | 寄存器写回缓存（`=0` 回到写通） |
-| `MACLATOR_JIT_TBI_MASK` | 开 | SP 相对地址省略 TBI 掩码（`=0` 始终掩码） |
-| `MACLATOR_JIT_RAS` | 关 | 返回地址影子栈（`=1` 启用；仅 JIT unit，AOT 回落 IBTC） |
-| `MACLATOR_JIT_NAN_SCALAR` / `_VECTOR` | 精确 | `=0` 走无守卫快路径 |
-| `MACLATOR_JIT_MEMFORWARD` | 开 | memcpy 族转发到宿主实现 |
-| `MACLATOR_JIT_SHA` | `sw` | `off`=interp、`sw`=软件 helper、`ni`=SHA-NI（当前为骨架，仍走软件） |
+| `FORK_JIT_DEFERRED_FLAGS` | 开 | 死条件码不写内存（`=0` 关闭） |
+| `FORK_JIT_WRITE_BACK` | 开 | 寄存器写回缓存（`=0` 回到写通） |
+| `FORK_JIT_TBI_MASK` | 开 | SP 相对地址省略 TBI 掩码（`=0` 始终掩码） |
+| `FORK_JIT_RAS` | 关 | 返回地址影子栈（`=1` 启用；仅 JIT unit，AOT 回落 IBTC） |
+| `FORK_JIT_NAN_SCALAR` / `_VECTOR` | 精确 | `=0` 走无守卫快路径 |
+| `FORK_JIT_MEMFORWARD` | 开 | memcpy 族转发到宿主实现 |
+| `FORK_JIT_SHA` | `sw` | `off`=interp、`sw`=软件 helper、`ni`=SHA-NI（当前为骨架，仍走软件） |
 | `MACLATOR_JIT_FMA` / `_OPERANDS` / `_LOOP_CACHE` / `_REGISTER_BUDGET` / `_BUDGET_COLD` / `_CSEL_CHAIN` / `_PACKED_FLAGS` | 开 | 既有 codegen 开关 |
 
 膨胀率预算：`bench/report.py --inflation-budget N` 同时检查 `inflation`（字节）与
@@ -321,11 +344,11 @@ export MACLATOR_CACHE=/tmp/wbcacheB; rm -rf $MACLATOR_CACHE
 MAC=./target/release/maclator; SR=$(ls -d ~/maclator-sysroot/*/ | head -1)
 $MAC --sysroot $SR /tmp/wbtest-arm64          # cold: exit 12（正确）
 $MAC --sysroot $SR /tmp/wbtest-arm64          # warm: exit 99（读到过期 w3）
-MACLATOR_JIT_WRITE_BACK=0 $MAC --sysroot $SR /tmp/wbtest-arm64  # exit 12
+FORK_JIT_WRITE_BACK=0 $MAC --sysroot $SR /tmp/wbtest-arm64  # exit 12
 $MAC --no-aot --sysroot $SR /tmp/wbtest-arm64                  # exit 12
 ```
 
-真实应用同样中招：`bench/apps/cli/bin/jq -c . /tmp/in.json` 冷跑正常，热跑第 2/3 次 SIGSEGV(139)；`MACLATOR_JIT_WRITE_BACK=0` 热跑正常（此时 AOT 因 flags_word 不符而不加载）。
+真实应用同样中招：`bench/apps/cli/bin/jq -c . /tmp/in.json` 冷跑正常，热跑第 2/3 次 SIGSEGV(139)；`FORK_JIT_WRITE_BACK=0` 热跑正常（此时 AOT 因 flags_word 不符而不加载）。
 
 根因：`goto()` 跳到同一 Unit 内其它块时直接 `jmp label`，跳过 `flush_dirty()`；AOT builder 把最多 4096 个块放进同一 Unit，块间直接跳转/fall-through 都走这条路径。**已修复**：内部块跳转前 flush（`loop_body` 回边不 flush），最小复现与 jq 热跑均通过。
 
@@ -335,7 +358,7 @@ IR 的覆盖率与生成码体积均用**确定性计数**衡量，不依赖墙�
 
 ```sh
 ./target/release/maclator --ir-stats bench/apps/cli/bin/rg
-MACLATOR_STATS=1 MACLATOR_JIT_IR=1 ./target/release/maclator --selftest-jit irlower 2000
+MACLATOR_STATS=1 FORK_JIT_IR=1 ./target/release/maclator --selftest-jit irlower 2000
 ```
 
 当前实测：`rg` 指令级 lift 97.73%、模型 lower 93.66%；真实应用（rg 扫描 crates/）整块 lift 82.2%、
@@ -437,35 +460,35 @@ VERIFY 模式开销（2026-12-04）：`MACLATOR_JIT_VERIFY=1`（每块单遍、�
 | config | inflation | host_insn_per_guest | translating_ms | status |
 |---|---:|---:|---:|---|
 | default | 33.20 | 7.75 | 218.9 | ok |
-| MACLATOR_JIT_DEFERRED_FLAGS=0 | 33.18 | 7.74 | 242.6 | ok |
-| MACLATOR_JIT_WRITE_BACK=0 | 33.46 | 7.71 | 232.1 | ok |
-| MACLATOR_JIT_TBI_MASK=0 | 33.28 | 7.77 | 276.6 | ok |
-| MACLATOR_JIT_RAS=1 | 34.63 | 8.07 | 291.7 | ok |
-| MACLATOR_JIT_NAN_SCALAR=0 | 33.20 | 7.75 | 285.2 | ok |
-| MACLATOR_JIT_NAN_VECTOR=0 | 33.20 | 7.75 | 338.5 | ok |
-| MACLATOR_JIT_MEMFORWARD=0 | 33.21 | 7.75 | 324.9 | ok |
-| MACLATOR_JIT_SHA=off | 33.20 | 7.75 | 377.2 | ok |
+| FORK_JIT_DEFERRED_FLAGS=0 | 33.18 | 7.74 | 242.6 | ok |
+| FORK_JIT_WRITE_BACK=0 | 33.46 | 7.71 | 232.1 | ok |
+| FORK_JIT_TBI_MASK=0 | 33.28 | 7.77 | 276.6 | ok |
+| FORK_JIT_RAS=1 | 34.63 | 8.07 | 291.7 | ok |
+| FORK_JIT_NAN_SCALAR=0 | 33.20 | 7.75 | 285.2 | ok |
+| FORK_JIT_NAN_VECTOR=0 | 33.20 | 7.75 | 338.5 | ok |
+| FORK_JIT_MEMFORWARD=0 | 33.21 | 7.75 | 324.9 | ok |
+| FORK_JIT_SHA=off | 33.20 | 7.75 | 377.2 | ok |
 | MACLATOR_JIT_FMA=0 | 33.17 | 7.74 | 372.7 | ok |
 | MACLATOR_JIT_PACKED_FLAGS=0 | 33.54 | 7.60 | 346.2 | ok |
 | MACLATOR_JIT_LOOP_CACHE=0 | 33.16 | 7.74 | 372.1 | ok |
-| MACLATOR_JIT_DST=0 | 33.18 | 7.74 | 364.7 | ok |
-| MACLATOR_JIT_VREG=0 | 33.20 | 7.75 | 355.9 | ok |
-| MACLATOR_JIT_FP_HOIST=0 | 33.18 | 7.74 | 476.8 | ok |
-| MACLATOR_JIT_CALLRET=1 | 33.20 | 7.75 | 534.7 | ok |
-| MACLATOR_JIT_SUPERBLOCK=1 | 33.18 | 7.74 | 767.4 | ok |
-| MACLATOR_JIT_FORWARD_GAP=0 | 32.05 | 7.72 | 767.4 | ok |
-| MACLATOR_JIT_CLONE=1 | 32.05 | 7.72 | 767.4 | ok |
-| MACLATOR_JIT_AOT_CHAIN=1 | 32.05 | 7.72 | 767.4 | ok |
-| MACLATOR_JIT_IR_LOWER=1 | 32.05 | 7.72 | 767.4 | ok |
-| MACLATOR_JIT_SUPERBLOCK_BOTH=1 | 31.50 | 7.55 | 767.4 | ok |
-| MACLATOR_JIT_SUPERBLOCK_B=1 | 31.80 | 7.65 | 767.4 | ok |
-| MACLATOR_JIT_B_GAP=512 | 31.70 | 7.62 | 767.4 | ok |
-| MACLATOR_JIT_HANDOFF=1 | 33.18 | 7.74 | 646.9 | ok |
-| MACLATOR_JIT_FALLTHROUGH=0 | 33.13 | 7.73 | 622.6 | ok |
-| MACLATOR_JIT_ATOMIC_COLD=0 | 33.20 | 7.74 | 581.2 | ok |
-| MACLATOR_JIT_EXIT_BUDGET=0 | 33.18 | 7.74 | 588.0 | ok |
-| MACLATOR_JIT_LAZY_FLAGS=0 | 33.20 | 7.74 | 876.8 | ok |
-| MACLATOR_JIT_SAFEFLAGS=0 | 33.18 | 7.74 | 1038.7 | ok |
+| FORK_JIT_DST=0 | 33.18 | 7.74 | 364.7 | ok |
+| FORK_JIT_VREG=0 | 33.20 | 7.75 | 355.9 | ok |
+| FORK_JIT_FP_HOIST=0 | 33.18 | 7.74 | 476.8 | ok |
+| FORK_JIT_CALLRET=1 | 33.20 | 7.75 | 534.7 | ok |
+| FORK_JIT_SUPERBLOCK=1 | 33.18 | 7.74 | 767.4 | ok |
+| FORK_JIT_FORWARD_GAP=0 | 32.05 | 7.72 | 767.4 | ok |
+| FORK_JIT_CLONE=1 | 32.05 | 7.72 | 767.4 | ok |
+| FORK_JIT_AOT_CHAIN=1 | 32.05 | 7.72 | 767.4 | ok |
+| FORK_JIT_IR_LOWER=1 | 32.05 | 7.72 | 767.4 | ok |
+| FORK_JIT_SUPERBLOCK_BOTH=1 | 31.50 | 7.55 | 767.4 | ok |
+| FORK_JIT_SUPERBLOCK_B=1 | 31.80 | 7.65 | 767.4 | ok |
+| FORK_JIT_B_GAP=512 | 31.70 | 7.62 | 767.4 | ok |
+| FORK_JIT_HANDOFF=1 | 33.18 | 7.74 | 646.9 | ok |
+| FORK_JIT_FALLTHROUGH=0 | 33.13 | 7.73 | 622.6 | ok |
+| FORK_JIT_ATOMIC_COLD=0 | 33.20 | 7.74 | 581.2 | ok |
+| FORK_JIT_EXIT_BUDGET=0 | 33.18 | 7.74 | 588.0 | ok |
+| FORK_JIT_LAZY_FLAGS=0 | 33.20 | 7.74 | 876.8 | ok |
+| FORK_JIT_SAFEFLAGS=0 | 33.18 | 7.74 | 1038.7 | ok |
 | MACLATOR_BG_TRANSLATE=1 | 32.96 | 7.70 | 2375.1 | ok |
 | MACLATOR_SHARED_CODE=1 | 33.18 | 7.74 | 819.3 | ok |
 
@@ -478,16 +501,16 @@ VERIFY 模式开销（2026-12-04）：`MACLATOR_JIT_VERIFY=1`（每块单遍、�
 | MACLATOR_JIT_BUDGET_COLD=0 | 40.72 | 8.68 | 246.2 | ok |
 | MACLATOR_JIT_OPERANDS=0 | 33.31 | 7.79 | 308.0 | ok |
 | MACLATOR_JIT_CSEL_CHAIN=0 | 33.23 | 7.75 | 228.6 | ok |
-| MACLATOR_JIT_IR=1 | 33.20 | 7.75 | 433.8 | ok |
-| MACLATOR_JIT_IR_E=1 | 33.13 | 7.73 | 250.5 | ok |
-| MACLATOR_JIT_IR_SEM=1 | n/a | n/a | n/a | opt-in IR 语义（默认关；仅 IR_E 路径；32+ 语义类含 X/W RBIT/CLZ/MADD/MSUB/移位寄存器、REV32-W/REV64-X、CSEL 族全部、SMULH/UMULH、div、regoff 等） |
-| MACLATOR_JIT_IR_FALLBACK=1 | n/a | n/a | n/a | opt-in 逐指令回退：不可 lift 指令在 IR_E 块内回退 direct/helper（默认关；排除 W-form 0x1a，7 应用全通、近全块覆盖；D34/R215） |
-| MACLATOR_JIT_IR_LOOPCACHE=1 | n/a | n/a | n/a | opt-in IR_E 自循环缓存：块级固定槽计划 + body 回边复用（对齐 direct loop_cache；默认关，收益边际） |
-| MACLATOR_JIT_LAZY_CC=1 | n/a | n/a | n/a | 实验性惰性条件码（D41）：语义在 CLI/jq/chromium 正确、净收益≈0且脆弱；**vscode/dsh 会崩（跨块 cc 状态 bug）**，勿启用，仅作研究参考 |
-| MACLATOR_JIT_PROFILE=interp-first/jit-first | n/a | n/a | n/a | 分层策略选择：interp-first（解释优先，软件渲染 GUI 如 alacritty 默认）/jit-first（强制 eager JIT）；默认 auto（alacritty 自动 interp-first，其它=24） |
-| MACLATOR_JIT_INTERP_AFTER_SECS=10 | n/a | n/a | n/a | interp-first 应用从 JIT 切换到解释优先的秒数（默认 10；扫描显示总进度最优） |
-| MACLATOR_JIT_IR_WB=1 | n/a | n/a | n/a | opt-in bank/width side-exit 写回（默认关；仅 IR_E 路径） |
-| MACLATOR_JIT_CC_OP=1 | n/a | n/a | n/a | opt-in cc_op 懒条件码模型（默认关；当前仅分析层） |
+| FORK_JIT_IR=1 | 33.20 | 7.75 | 433.8 | ok |
+| FORK_JIT_IR_E=1 | 33.13 | 7.73 | 250.5 | ok |
+| FORK_JIT_IR_SEM=1 | n/a | n/a | n/a | opt-in IR 语义（默认关；仅 IR_E 路径；32+ 语义类含 X/W RBIT/CLZ/MADD/MSUB/移位寄存器、REV32-W/REV64-X、CSEL 族全部、SMULH/UMULH、div、regoff 等） |
+| FORK_JIT_IR_FALLBACK=1 | n/a | n/a | n/a | opt-in 逐指令回退：不可 lift 指令在 IR_E 块内回退 direct/helper（默认关；排除 W-form 0x1a，7 应用全通、近全块覆盖；D34/R215） |
+| FORK_JIT_IR_LOOPCACHE=1 | n/a | n/a | n/a | opt-in IR_E 自循环缓存：块级固定槽计划 + body 回边复用（对齐 direct loop_cache；默认关，收益边际） |
+| FORK_JIT_LAZY_CC=1 | n/a | n/a | n/a | 实验性惰性条件码（D41）：语义在 CLI/jq/chromium 正确、净收益≈0且脆弱；**vscode/dsh 会崩（跨块 cc 状态 bug）**，勿启用，仅作研究参考 |
+| FORK_JIT_PROFILE=interp-first/jit-first | n/a | n/a | n/a | 分层策略选择：interp-first（解释优先，软件渲染 GUI 如 alacritty 默认）/jit-first（强制 eager JIT）；默认 auto（alacritty 自动 interp-first，其它=24） |
+| FORK_JIT_INTERP_AFTER_SECS=10 | n/a | n/a | n/a | interp-first 应用从 JIT 切换到解释优先的秒数（默认 10；扫描显示总进度最优） |
+| FORK_JIT_IR_WB=1 | n/a | n/a | n/a | opt-in bank/width side-exit 写回（默认关；仅 IR_E 路径） |
+| FORK_JIT_CC_OP=1 | n/a | n/a | n/a | opt-in cc_op 懒条件码模型（默认关；当前仅分析层） |
 
 调试/运维开关（不参与性能 A/B）：`MACLATOR_DISAS`、`MACLATOR_TRACE*`、`MACLATOR_SELFTEST_*`、`MACLATOR_WL_*`、`MACLATOR_AOT_MAX_CODE`、`MACLATOR_AOT_SYNC`、`MACLATOR_SPIN_DEBUG`、`MACLATOR_NO_COMMPAGE`。
 
@@ -505,14 +528,14 @@ VERIFY 模式开销（2026-12-04）：`MACLATOR_JIT_VERIFY=1`（每块单遍、�
 | config | inflation | host_insn_per_guest | translating_ms | status |
 |---|---:|---:|---:|---|
 | default | 33.20 | 7.75 | 159.7 | ok |
-| MACLATOR_JIT_DEFERRED_FLAGS=0 | 33.20 | 7.74 | 167.9 | ok |
-| MACLATOR_JIT_WRITE_BACK=0 | 33.46 | 7.71 | 158.8 | ok |
-| MACLATOR_JIT_TBI_MASK=0 | 33.31 | 7.77 | 163.3 | ok |
-| MACLATOR_JIT_RAS=1 | 34.64 | 8.07 | 164.6 | ok |
-| MACLATOR_JIT_NAN_SCALAR=0 | 33.18 | 7.74 | 160.6 | ok |
-| MACLATOR_JIT_NAN_VECTOR=0 | 33.20 | 7.75 | 159.6 | ok |
-| MACLATOR_JIT_MEMFORWARD=0 | 33.21 | 7.75 | 151.6 | ok |
-| MACLATOR_JIT_SHA=off | 33.18 | 7.74 | 158.8 | ok |
+| FORK_JIT_DEFERRED_FLAGS=0 | 33.20 | 7.74 | 167.9 | ok |
+| FORK_JIT_WRITE_BACK=0 | 33.46 | 7.71 | 158.8 | ok |
+| FORK_JIT_TBI_MASK=0 | 33.31 | 7.77 | 163.3 | ok |
+| FORK_JIT_RAS=1 | 34.64 | 8.07 | 164.6 | ok |
+| FORK_JIT_NAN_SCALAR=0 | 33.18 | 7.74 | 160.6 | ok |
+| FORK_JIT_NAN_VECTOR=0 | 33.20 | 7.75 | 159.6 | ok |
+| FORK_JIT_MEMFORWARD=0 | 33.21 | 7.75 | 151.6 | ok |
+| FORK_JIT_SHA=off | 33.18 | 7.74 | 158.8 | ok |
 | MACLATOR_JIT_FMA=0 | 33.18 | 7.74 | 167.9 | ok |
 | MACLATOR_JIT_PACKED_FLAGS=0 | 33.53 | 7.59 | 157.8 | ok |
 | MACLATOR_JIT_LOOP_CACHE=0 | 33.16 | 7.74 | 156.6 | ok |
@@ -520,19 +543,19 @@ VERIFY 模式开销（2026-12-04）：`MACLATOR_JIT_VERIFY=1`（每块单遍、�
 | MACLATOR_JIT_BUDGET_COLD=0 | 40.72 | 8.68 | 160.1 | ok |
 | MACLATOR_JIT_OPERANDS=0 | 33.33 | 7.79 | 159.1 | ok |
 | MACLATOR_JIT_CSEL_CHAIN=0 | 33.21 | 7.75 | 164.5 | ok |
-| MACLATOR_JIT_IR=1 | 33.20 | 7.75 | 203.5 | ok |
-| MACLATOR_JIT_IR_E=1 | 33.20 | 7.75 | 161.8 | ok |
-| MACLATOR_JIT_DST=0 | 33.18 | 7.74 | 153.9 | ok |
-| MACLATOR_JIT_VREG=0 | 33.20 | 7.75 | 163.0 | ok |
-| MACLATOR_JIT_FP_HOIST=0 | 33.20 | 7.75 | 159.0 | ok |
-| MACLATOR_JIT_CALLRET=1 | 33.20 | 7.74 | 159.6 | ok |
-| MACLATOR_JIT_SUPERBLOCK=1 | 33.20 | 7.75 | 160.7 | ok |
-| MACLATOR_JIT_HANDOFF=1 | 33.18 | 7.74 | 157.1 | ok |
-| MACLATOR_JIT_FALLTHROUGH=0 | 33.18 | 7.74 | 161.3 | ok |
-| MACLATOR_JIT_ATOMIC_COLD=0 | 33.20 | 7.74 | 170.1 | ok |
-| MACLATOR_JIT_EXIT_BUDGET=0 | 33.18 | 7.74 | 157.2 | ok |
-| MACLATOR_JIT_LAZY_FLAGS=0 | 33.18 | 7.74 | 163.1 | ok |
-| MACLATOR_JIT_SAFEFLAGS=0 | 33.18 | 7.74 | 156.1 | ok |
+| FORK_JIT_IR=1 | 33.20 | 7.75 | 203.5 | ok |
+| FORK_JIT_IR_E=1 | 33.20 | 7.75 | 161.8 | ok |
+| FORK_JIT_DST=0 | 33.18 | 7.74 | 153.9 | ok |
+| FORK_JIT_VREG=0 | 33.20 | 7.75 | 163.0 | ok |
+| FORK_JIT_FP_HOIST=0 | 33.20 | 7.75 | 159.0 | ok |
+| FORK_JIT_CALLRET=1 | 33.20 | 7.74 | 159.6 | ok |
+| FORK_JIT_SUPERBLOCK=1 | 33.20 | 7.75 | 160.7 | ok |
+| FORK_JIT_HANDOFF=1 | 33.18 | 7.74 | 157.1 | ok |
+| FORK_JIT_FALLTHROUGH=0 | 33.18 | 7.74 | 161.3 | ok |
+| FORK_JIT_ATOMIC_COLD=0 | 33.20 | 7.74 | 170.1 | ok |
+| FORK_JIT_EXIT_BUDGET=0 | 33.18 | 7.74 | 157.2 | ok |
+| FORK_JIT_LAZY_FLAGS=0 | 33.18 | 7.74 | 163.1 | ok |
+| FORK_JIT_SAFEFLAGS=0 | 33.18 | 7.74 | 156.1 | ok |
 | MACLATOR_BG_TRANSLATE=1 | 32.94 | 7.69 | 354.3 | ok |
 | MACLATOR_SHARED_CODE=1 | 33.18 | 7.74 | 161.0 | ok |
 | MACLATOR_TRANSLATE_SHARDS=1 | 33.20 | 7.75 | 164.4 | ok |
@@ -546,14 +569,14 @@ VERIFY 模式开销（2026-12-04）：`MACLATOR_JIT_VERIFY=1`（每块单遍、�
 | config | inflation | host_insn_per_guest | translating_ms | status |
 |---|---:|---:|---:|---|
 | default | 33.18 | 7.74 | 246.1 | ok |
-| MACLATOR_JIT_DEFERRED_FLAGS=0 | 33.20 | 7.74 | 191.5 | ok |
-| MACLATOR_JIT_WRITE_BACK=0 | 33.46 | 7.71 | 206.9 | ok |
-| MACLATOR_JIT_TBI_MASK=0 | 33.28 | 7.77 | 233.0 | ok |
-| MACLATOR_JIT_RAS=1 | 34.62 | 8.06 | 238.4 | ok |
-| MACLATOR_JIT_NAN_SCALAR=0 | 33.20 | 7.75 | 224.5 | ok |
-| MACLATOR_JIT_NAN_VECTOR=0 | 33.18 | 7.74 | 164.9 | ok |
-| MACLATOR_JIT_MEMFORWARD=0 | 33.23 | 7.75 | 151.2 | ok |
-| MACLATOR_JIT_SHA=off | 33.13 | 7.73 | 159.2 | ok |
+| FORK_JIT_DEFERRED_FLAGS=0 | 33.20 | 7.74 | 191.5 | ok |
+| FORK_JIT_WRITE_BACK=0 | 33.46 | 7.71 | 206.9 | ok |
+| FORK_JIT_TBI_MASK=0 | 33.28 | 7.77 | 233.0 | ok |
+| FORK_JIT_RAS=1 | 34.62 | 8.06 | 238.4 | ok |
+| FORK_JIT_NAN_SCALAR=0 | 33.20 | 7.75 | 224.5 | ok |
+| FORK_JIT_NAN_VECTOR=0 | 33.18 | 7.74 | 164.9 | ok |
+| FORK_JIT_MEMFORWARD=0 | 33.23 | 7.75 | 151.2 | ok |
+| FORK_JIT_SHA=off | 33.13 | 7.73 | 159.2 | ok |
 | MACLATOR_JIT_FMA=0 | 33.18 | 7.74 | 161.9 | ok |
 | MACLATOR_JIT_PACKED_FLAGS=0 | 33.52 | 7.59 | 167.3 | ok |
 | MACLATOR_JIT_LOOP_CACHE=0 | 33.16 | 7.74 | 163.0 | ok |
@@ -561,19 +584,19 @@ VERIFY 模式开销（2026-12-04）：`MACLATOR_JIT_VERIFY=1`（每块单遍、�
 | MACLATOR_JIT_BUDGET_COLD=0 | 40.72 | 8.68 | 164.1 | ok |
 | MACLATOR_JIT_OPERANDS=0 | 33.34 | 7.80 | 160.2 | ok |
 | MACLATOR_JIT_CSEL_CHAIN=0 | 33.19 | 7.74 | 155.3 | ok |
-| MACLATOR_JIT_IR=1 | 33.18 | 7.74 | 208.0 | ok |
-| MACLATOR_JIT_IR_E=1 | 33.13 | 7.73 | 156.9 | ok |
-| MACLATOR_JIT_DST=0 | 33.18 | 7.74 | 157.5 | ok |
-| MACLATOR_JIT_VREG=0 | 33.18 | 7.74 | 164.2 | ok |
-| MACLATOR_JIT_FP_HOIST=0 | 33.18 | 7.74 | 157.6 | ok |
-| MACLATOR_JIT_CALLRET=1 | 33.18 | 7.74 | 160.7 | ok |
-| MACLATOR_JIT_SUPERBLOCK=1 | 33.18 | 7.74 | 154.6 | ok |
-| MACLATOR_JIT_HANDOFF=1 | 33.18 | 7.74 | 155.4 | ok |
-| MACLATOR_JIT_FALLTHROUGH=0 | 33.20 | 7.74 | 154.5 | ok |
-| MACLATOR_JIT_ATOMIC_COLD=0 | 33.20 | 7.75 | 156.6 | ok |
-| MACLATOR_JIT_EXIT_BUDGET=0 | 33.18 | 7.74 | 167.5 | ok |
-| MACLATOR_JIT_LAZY_FLAGS=0 | 33.20 | 7.75 | 164.2 | ok |
-| MACLATOR_JIT_SAFEFLAGS=0 | 33.18 | 7.74 | 155.1 | ok |
+| FORK_JIT_IR=1 | 33.18 | 7.74 | 208.0 | ok |
+| FORK_JIT_IR_E=1 | 33.13 | 7.73 | 156.9 | ok |
+| FORK_JIT_DST=0 | 33.18 | 7.74 | 157.5 | ok |
+| FORK_JIT_VREG=0 | 33.18 | 7.74 | 164.2 | ok |
+| FORK_JIT_FP_HOIST=0 | 33.18 | 7.74 | 157.6 | ok |
+| FORK_JIT_CALLRET=1 | 33.18 | 7.74 | 160.7 | ok |
+| FORK_JIT_SUPERBLOCK=1 | 33.18 | 7.74 | 154.6 | ok |
+| FORK_JIT_HANDOFF=1 | 33.18 | 7.74 | 155.4 | ok |
+| FORK_JIT_FALLTHROUGH=0 | 33.20 | 7.74 | 154.5 | ok |
+| FORK_JIT_ATOMIC_COLD=0 | 33.20 | 7.75 | 156.6 | ok |
+| FORK_JIT_EXIT_BUDGET=0 | 33.18 | 7.74 | 167.5 | ok |
+| FORK_JIT_LAZY_FLAGS=0 | 33.20 | 7.75 | 164.2 | ok |
+| FORK_JIT_SAFEFLAGS=0 | 33.18 | 7.74 | 155.1 | ok |
 | MACLATOR_BG_TRANSLATE=1 | 32.94 | 7.69 | 349.6 | ok |
 | MACLATOR_SHARED_CODE=1 | 33.18 | 7.74 | 158.3 | ok |
 | MACLATOR_TRANSLATE_SHARDS=1 | 33.13 | 7.73 | 151.3 | ok |
@@ -602,12 +625,12 @@ VERIFY 模式开销（2026-12-04）：`MACLATOR_JIT_VERIFY=1`（每块单遍、�
 
 | 开关 | 结果 | 说明 |
 |---|---|---|
-| `MACLATOR_JIT_SUPERBLOCK=1` | inflation 33.1→32.05；branch/loopcache/dpreg/simd 全绿 | not-taken 紧邻延伸，unit 上限 192 |
+| `FORK_JIT_SUPERBLOCK=1` | inflation 33.1→32.05；branch/loopcache/dpreg/simd 全绿 | not-taken 紧邻延伸，unit 上限 192 |
 | `MACLATOR_BBV=<profile>` | rg: 1835→1825 units | 用真实 rg 运行生成 `main-*.profile`，按 taken/fallthrough 频次选择方向 |
-| `MACLATOR_JIT_FORWARD_GAP=0` | rg: 1825→1835 units | 关闭 taken 方向前向延伸 |
-| `MACLATOR_JIT_HANDOFF=1` | inflation 32.05→31.97；loopcache 20784/0；bench-arm64 RC=0 | 简化版：目标已翻译时 flush dirty 后直接 jmp host |
+| `FORK_JIT_FORWARD_GAP=0` | rg: 1825→1835 units | 关闭 taken 方向前向延伸 |
+| `FORK_JIT_HANDOFF=1` | inflation 32.05→31.97；loopcache 20784/0；bench-arm64 RC=0 | 简化版：目标已翻译时 flush dirty 后直接 jmp host |
 
-`MACLATOR_JIT_FORWARD_GAP` 已加入 `bench/switch_matrix.py`，switch audit 40/0。
+`FORK_JIT_FORWARD_GAP` 已加入 `bench/switch_matrix.py`，switch audit 40/0。
 
 ## 块税复测（2026-12-06，superblock 后）
 

@@ -6,7 +6,7 @@ BIN = os.environ.get("MACLATOR_BIN", os.path.join(ROOT, "target", "release", "ma
 SYS = os.environ.get("MACLATOR_SYSROOT")
 if not SYS:
     import glob
-    cands = glob.glob(os.path.expanduser("~/maclator-sysroot/*/"))
+    cands = sorted(glob.glob(os.path.expanduser("~/maclator-sysroot/*/")))
     SYS = cands[0].rstrip("/") if cands else ""
 assert SYS and os.path.isfile(os.path.join(SYS, "dyld_shared_cache_arm64e")), "missing sysroot"
 

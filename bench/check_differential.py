@@ -8,7 +8,7 @@ BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("MACLATOR_BIN", os.path.join(BASE, "target", "release", "maclator"))
 SYS = os.environ.get("MACLATOR_SYSROOT")
 if not SYS:
-    c = glob.glob(os.path.expanduser("~/maclator-sysroot/*/"))
+    c = sorted(glob.glob(os.path.expanduser("~/maclator-sysroot/*/")))
     SYS = c[0].rstrip("/") if c else ""
 JQ = os.path.join(BASE, "bench", "apps", "cli", "bin", "jq")
 if not (os.path.exists(BIN) and SYS and os.path.exists(JQ)):
