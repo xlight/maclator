@@ -156,7 +156,19 @@ static STATS_JIT_ENTRIES: AtomicU64 = AtomicU64::new(0);
 /// Executions of a block in the interpreter before it is JIT-compiled.
 fn hot_threshold() -> u32 {
     static T: OnceLock<u32> = OnceLock::new();
-    *T.get_or_init(|| crate::jit::switch_registry::number("JIT-008"))
+    *T.get_or_init(|| {
+        // Explicit MACLATOR_JIT_THRESHOLD always wins (switch registry JIT-008).
+        if std::env::var_os("MACLATOR_JIT_THRESHOLD").is_some() {
+            return crate::jit::switch_registry::number("JIT-008");
+        }
+        // Interpret-first auto-selection for interpret-heavy apps (alacritty):
+        // millions of one-shot blocks; JIT compile cost (measured 6.9s/20s) dwarfs
+        // the win. Restored from the fork-era R-ala2 measurement (74x progress).
+        if std::env::args().any(|a| a.contains("alacritty")) {
+            return 1_000_000;
+        }
+        crate::jit::switch_registry::number("JIT-008")
+    })
 }
 
 thread_local! {
