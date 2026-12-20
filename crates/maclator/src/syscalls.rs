@@ -121,6 +121,17 @@ pub fn handle_svc(cpu: &mut Cpu) {
     let trace = TRACE.load(Ordering::Relaxed);
     if trace {
         eprintln!("[sys] {}#{}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}) pc={:#x}", syscall_name(n), n, args[0], args[1], args[2], args[3], args[4], args[5], cpu.pc - 4);
+        // Trace aid: decode the path argument of path-taking syscalls (open/stat/access/...),
+        // so "which file is being opened over and over" can be read straight off the trace.
+        if matches!(n, 5 | 339 | 340 | 46 | 45 | 416 | 463 | 398) {
+            let mut buf = [0u8; 512];
+            if crate::guestmem::read(args[0], &mut buf) {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                if len > 0 {
+                    eprintln!("[sys]     path={}", String::from_utf8_lossy(&buf[..len]));
+                }
+            }
+        }
     }
     bsd(cpu, n, args);
     if trace {

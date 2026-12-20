@@ -1,0 +1,85 @@
+[mclgui] window-show shim loaded (debug=1)
+[mclgui] installed: flushBuffer/setView:/setContents:/center/orderFront*/makeKeyAndOrderFront: policy=0
+[mclgui] layer.setContents: layer=CALayer contents=__NSCFType <0x2056185c0> superlayer=CUIWindowFrameLayer
+[mclgui] layer.setContents: layer=CALayer contents=__NSCFType <0x2056197f0> superlayer=CUIWindowFrameLayer
+[mclgui] layer.setContents: layer=CALayer contents=__NSCFType <0x20561a990> superlayer=CUIWindowFrameLayer
+[mclgui] layer.setContents: layer=CALayer contents=__NSCFType <0x205623ba0> superlayer=nil
+[mclgui] layer.setContents: layer=CUIWindowFrameLayer contents=(nil) superlayer=nil
+[mclgui] layer.setContents: layer=CALayer contents=__NSCFType <0x2056185c0> superlayer=CUIWindowFrameLayer
+[mclgui] layer.setContents: layer=NSCGSWindowBackingStoreLayer contents=__NSCFType <0x205628710> superlayer=nil
+[mclgui] window.center: before={{0, 0}, {800, 628}} screens=2
+[mclgui] window.center: after={{880, 590}, {800, 628}} visibleFrame0={{0, 0}, {2560, 1415}}
+[mclgui] setView: ctx=0x203bd00e0 view=WinitView
+[mclgui] layer.setContents: layer=_NSOpenGLViewBackingLayer contents=NSCGLSurface <0x2056fc2c0> superlayer=nil
+[mclgui]   layer: view=WinitView wantsLayer=1
+[mclgui]   layer[0]: _NSOpenGLViewBackingLayer frame={{0, 0}, {800, 600}} contents=NSCGLSurface <0x2056fc2c0> sublayers=0
+[mclgui]   window: WinitWindow frame={{880, 590}, {800, 628}} visible=0
+[mclgui] flush#1 ctx=0x203bd00e0 view=WinitView window=WinitWindow
+[mclgui]   readback: sum=168234318 read_buffer=0x405 fbo=0x0 read_pixels_error=0x0 probe_error=0x0
+[mclgui]   layer: view=WinitView wantsLayer=1
+[mclgui]   layer[0]: _NSOpenGLViewBackingLayer frame={{0, 0}, {800, 600}} contents=NSCGLSurface <0x2056fc2c0> sublayers=0
+[mclgui]   window: WinitWindow frame={{880, 590}, {800, 628}} visible=0
+[mclgui]   cg[optionOnScreenOnly] (flush): <none for pid 92997 / owner Alacritty>
+[mclgui]   cg[optionAll] (flush):
+[mclgui]     cg num=18889 bounds=(0,0 800x600) onscreen=- mem=1923424 store=2
+[mclgui]     cg num=18888 bounds=(0,0 0x0) onscreen=- mem=2288 store=1
+[mclgui]     cg num=18887 bounds=(0,0 0x0) onscreen=- mem=2288 store=1
+[mclgui] window.makeKeyAndOrderFront:: frame={{880, 590}, {800, 628}} visible=0 policy=0 active=0
+[mclgui]   cg[optionOnScreenOnly] (makeKeyAndOrderFront:): <none for pid 92997 / owner Alacritty>
+[mclgui]   cg[optionAll] (makeKeyAndOrderFront:):
+[mclgui]     cg num=18889 bounds=(0,0 800x600) onscreen=- mem=1923424 store=2
+[mclgui]     cg num=18888 bounds=(0,0 0x0) onscreen=- mem=2288 store=1
+[mclgui]     cg num=18887 bounds=(0,0 0x0) onscreen=- mem=2288 store=1
+[mclgui]   cg[optionOnScreenOnly] (after makeKeyAndOrderFront:): <none for pid 92997 / owner Alacritty>
+[mclgui]   cg[optionAll] (after makeKeyAndOrderFront:):
+[mclgui]     cg num=18889 bounds=(0,0 800x600) onscreen=- mem=1923424 store=2
+[mclgui]     cg num=18888 bounds=(0,0 0x0) onscreen=- mem=2288 store=1
+[mclgui]     cg num=18887 bounds=(0,0 0x0) onscreen=- mem=2288 store=1
+[mclgui] window.makeKeyAndOrderFront:: frame={{880, 590}, {800, 628}} visible=1 policy=0 active=0
+[mclgui]   cg[optionOnScreenOnly] (makeKeyAndOrderFront:): <none for pid 92997 / owner Alacritty>
+[mclgui]   cg[optionAll] (makeKeyAndOrderFront:):
+[mclgui]     cg num=18889 bounds=(0,0 800x600) onscreen=- mem=1923424 store=2
+[mclgui]     cg num=18888 bounds=(0,0 0x0) onscreen=- mem=2288 store=1
+[mclgui]     cg num=18887 bounds=(0,0 0x0) onscreen=- mem=2288 store=1
+[mclgui]   cg[optionOnScreenOnly] (after makeKeyAndOrderFront:): <none for pid 92997 / owner Alacritty>
+[mclgui]   cg[optionAll] (after makeKeyAndOrderFront:):
+[mclgui]     cg num=18889 bounds=(0,0 800x600) onscreen=- mem=1923424 store=2
+[mclgui]     cg num=18888 bounds=(0,0 0x0) onscreen=- mem=2288 store=1
+[mclgui]     cg num=18887 bounds=(0,0 0x0) onscreen=- mem=2288 store=1
+[mclgui] layer.setContents: layer=CUIWindowFrameLayer contents=(nil) superlayer=nil
+[mclgui] layer.setContents: layer=CALayer contents=__NSCFType <0x2056185c0> superlayer=CUIWindowFrameLayer
+[mclgui] layer.setContents: layer=CALayer contents=__NSCFType <0x2056185c0> superlayer=CUIWindowFrameLayer
+[mclgui] layer.setContents: layer=CALayer contents=__NSCFType <0x2056197f0> superlayer=CUIWindowFrameLayer
+[mclgui] layer.setContents: layer=CALayer contents=__NSCFType <0x20561a990> superlayer=CUIWindowFrameLayer
+[mclgui] layer.setContents: layer=_NSViewBackingLayer contents=_NSImageLayerContents <0x205686680> superlayer=_NSViewBackingLayer
+[mclgui] layer.setContents: layer=_NSViewBackingLayer contents=_NSImageLayerContents <0x20569ecc0> superlayer=_NSViewBackingLayer
+[mclgui] layer.setContents: layer=_NSViewBackingLayer contents=_NSImageLayerContents <0x2056ba1d0> superlayer=_NSViewBackingLayer
+[mclgui] layer.setContents: layer=NSTextLayer contents=__NSCFType <0x2056ee900> superlayer=_NSViewBackingLayer
+[mclgui] flush#2 ctx=0x203bd00e0 view=WinitView window=WinitWindow
+[mclgui]   readback: sum=168234318 read_buffer=0x405 fbo=0x0 read_pixels_error=0x0 probe_error=0x0
+[mclgui]   layer: view=WinitView wantsLayer=1
+[mclgui]   layer[0]: _NSOpenGLViewBackingLayer frame={{0, 0}, {800, 600}} contents=NSCGLSurface <0x2056fc2c0> sublayers=0
+[mclgui]   layer[1]: _NSViewBackingLayer frame={{0, 0}, {800, 628}} contents=(nil) sublayers=4
+[mclgui]   layer[2]: CALayer frame={{0, 0}, {0, 0}} contents=(nil) sublayers=1
+[mclgui]   layer[3]: CALayer frame={{0, 0}, {800, 628}} contents=(nil) sublayers=2
+[mclgui]   window: WinitWindow frame={{880, 590}, {800, 628}} visible=1
+[mclgui]   cg[optionOnScreenOnly] (flush): <none for pid 92997 / owner Alacritty>
+[mclgui]   cg[optionAll] (flush):
+[mclgui]     cg num=18889 bounds=(0,0 800x600) onscreen=- mem=1923424 store=2
+[mclgui]     cg num=18888 bounds=(0,0 0x0) onscreen=- mem=2288 store=1
+[mclgui]     cg num=18887 bounds=(0,0 0x0) onscreen=- mem=2288 store=1
+[mclgui] layer.setContents: layer=CALayer contents=(nil) superlayer=CUIWindowFrameLayer
+[mclgui] flush#3 ctx=0x203bd00e0 view=WinitView window=WinitWindow
+[mclgui]   readback: sum=168234318 read_buffer=0x405 fbo=0x0 read_pixels_error=0x0 probe_error=0x0
+[mclgui]   layer: view=WinitView wantsLayer=1
+[mclgui]   layer[0]: _NSOpenGLViewBackingLayer frame={{0, 0}, {800, 600}} contents=NSCGLSurface <0x2056fc2c0> sublayers=0
+[mclgui]   layer[1]: _NSViewBackingLayer frame={{0, 0}, {800, 628}} contents=(nil) sublayers=4
+[mclgui]   layer[2]: CALayer frame={{0, 0}, {0, 0}} contents=(nil) sublayers=1
+[mclgui]   layer[3]: CALayer frame={{0, 0}, {800, 628}} contents=(nil) sublayers=2
+[mclgui]   window: WinitWindow frame={{880, 590}, {800, 628}} visible=1
+[mclgui]   cg[optionOnScreenOnly] (flush):
+[mclgui]     cg num=18887 bounds=(880,222 800x628) onscreen=1 mem=2288 store=1
+[mclgui]   cg[optionAll] (flush):
+[mclgui]     cg num=18889 bounds=(0,0 800x600) onscreen=- mem=1923424 store=2
+[mclgui]     cg num=18888 bounds=(0,0 0x0) onscreen=- mem=2288 store=1
+[mclgui]     cg num=18887 bounds=(880,222 800x628) onscreen=1 mem=2288 store=1

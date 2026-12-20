@@ -35,7 +35,14 @@ static void logf_(const char *fmt, ...) {
     if (!g_debug) return;
     va_list ap; va_start(ap, fmt);
     pthread_mutex_lock(&g_log_lock);
-    fprintf(stderr, "[mclgui] ");
+    // Monotonic milliseconds since shim load, so frame intervals can be read off the log.
+    static struct timespec t0;
+    static int t0_set = 0;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (!t0_set) { t0 = now; t0_set = 1; }
+    long long ms = (now.tv_sec - t0.tv_sec) * 1000LL + (now.tv_nsec - t0.tv_nsec) / 1000000;
+    fprintf(stderr, "[mclgui %8lldms] ", ms);
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
     fflush(stderr);
@@ -204,6 +211,36 @@ static void my_makeKeyAndOrderFront(NSWindow *self, SEL _cmd, id sender) {
     log_order("makeKeyAndOrderFront:", self); orig_makeKeyAndOrderFront(self, _cmd, sender); dump_cg_windows("after makeKeyAndOrderFront:");
 }
 
+// ---- run loop observation (why redraws are starved) --------------------------------------
+//
+// winit delivers RedrawRequested from the RunLoopObserver(beforeWaiting) callback
+// (app_state.rs L369-390): request_redraw() pushes into pending_redraw and calls
+// CFRunLoopWakeUp; the loop then wakes, fires beforeWaiting, and the pending redraws are
+// dispatched there. If the wake does not reach the loop, or beforeWaiting stops firing, the
+// redraws pile up unrendered — "PTY has data but only an occasional frame". So count both:
+//   wakeups  = calls to CFRunLoopWakeUp (interposed)
+//   waits    = beforeWaiting ticks of our own observer on the main loop
+//   sources  = handled-by-sources ticks (how many loop turns processed events)
+
+static _Atomic unsigned long g_wakeups, g_wait_ticks, g_source_ticks, g_flush_ts_last;
+static CFRunLoopObserverRef g_observer;
+
+static void observer_cb(CFRunLoopObserverRef obs, CFRunLoopActivity activity, void *info) {
+    if (activity == kCFRunLoopBeforeWaiting) {
+        g_wait_ticks++;
+        if (g_debug && (g_wait_ticks % 50 == 1)) logf_("runloop: beforeWaiting tick=%lu wakeups=%lu sources=%lu flushes=%d",
+                                                       g_wait_ticks, g_wakeups, g_source_ticks, g_frames);
+    } else if (activity == kCFRunLoopAfterWaiting) {
+        // no-op: kept symmetric so the observer is obviously about loop turns, not events
+    }
+}
+
+void mclgui_CFRunLoopWakeUp(CFRunLoopRef rl) {
+    if (rl == CFRunLoopGetMain()) g_wakeups++;
+    CFRunLoopWakeUp(rl);
+}
+#define CFRunLoopWakeUp mclgui_CFRunLoopWakeUp
+
 // ---- install -------------------------------------------------------------------------------
 
 __attribute__((constructor)) static void mclgui_init(void) {
@@ -225,6 +262,10 @@ __attribute__((constructor)) static void mclgui_init(void) {
         Method sc = class_getInstanceMethod(layer, @selector(setContents:));
         if (sc) { orig_setContents = (void (*)(id, SEL, id))method_getImplementation(sc); method_setImplementation(sc, (IMP)my_setContents); }
     }
+    // Our own observer on the main loop: tells us whether the loop keeps turning.
+    g_observer = CFRunLoopObserverCreate(kCFAllocatorDefault, kCFRunLoopBeforeWaiting | kCFRunLoopAfterWaiting,
+                                          true /*repeats*/, 0 /*order*/, observer_cb, NULL);
+    if (g_observer) CFRunLoopAddObserver(CFRunLoopGetMain(), g_observer, kCFRunLoopCommonModes);
     Class win = NSClassFromString(@"NSWindow");
     if (win) {
         swizzle_frame(win, @selector(center), (void *)my_center, (void **)&orig_center);
