@@ -2700,6 +2700,79 @@ impl<'a> E<'a> {
         let rm = bits(insn, 20, 16);
         let q = bit(insn, 30) != 0;
 
+        // ---- FMLA (three same, FP32/F64): Vd += Vn * Vm ----
+        if insn & 0x9F20_0400 == 0x0E20_0400 && bit(insn, 29) == 0 && bit(insn, 23) == 0 && bits(insn, 15, 11) == 0b11001 && native_fma() {
+            let saved_rc = self.u.rc;
+            let saved_frozen = self.u.rc_frozen;
+            let dbl = bit(insn, 22) != 0; // 0 => S (4S), 1 => D (2D)
+            let mut slow = self.new_label();
+            let mut done = self.new_label();
+            a!(self, cmp(qword_ptr(r15 + off::FPCR as i32), 0));
+            a!(self, jne(slow));
+            self.vld(xmm0, rd, q);
+            self.vld(xmm1, rn, q);
+            self.vld(xmm2, rm, q);
+            if dbl { a!(self, vfmadd231pd(xmm0, xmm1, xmm2)); } else { a!(self, vfmadd231ps(xmm0, xmm1, xmm2)); }
+            a!(self, vzeroupper());
+            if dbl {
+                a!(self, ucomisd(xmm0, xmm0));
+                a!(self, jp(slow));
+                a!(self, movdqa(xmm3, xmm0));
+                a!(self, psrldq(xmm3, 8));
+                a!(self, ucomisd(xmm3, xmm3));
+                a!(self, jp(slow));
+            } else {
+                a!(self, movdqa(xmm3, xmm0));
+                a!(self, cmpps(xmm3, xmm0, 3)); // NaN lanes -> reference
+                a!(self, movmskps(eax, xmm3));
+                a!(self, test(eax, eax));
+                a!(self, jne(slow));
+            }
+            self.vfin(rd, q);
+            a!(self, jmp(done));
+            self.u.a.set_label(&mut slow).unwrap();
+            self.fallback(insn);
+            self.u.a.set_label(&mut done).unwrap();
+            a!(self, nop());
+            self.u.rc = saved_rc;
+            self.u.rc_frozen = saved_frozen;
+            return true;
+        }
+
+        // ---- FMLA (vector x indexed element, FP32 S); selftest ffdff798:4f801000 ----
+        if insn & 0xFFDF_F798 == 0x4F80_1000 && native_fma() {
+            let size = bits(insn, 23, 22);
+            if size != 0b10 { return false; }
+            let index = (((bit(insn, 11)) << 1) | bit(insn, 21)) & 3;
+            let rmx = ((bit(insn, 20)) << 4) | rm;
+            let saved_rc = self.u.rc;
+            let saved_frozen = self.u.rc_frozen;
+            let mut slow = self.new_label();
+            let mut done = self.new_label();
+            a!(self, cmp(qword_ptr(r15 + off::FPCR as i32), 0));
+            a!(self, jne(slow));
+            self.vld(xmm0, rd, q);
+            self.vld(xmm1, rn, q);
+            self.vld(xmm2, rmx, q);
+            a!(self, pshufd(xmm2, xmm2, (index * 0x55) as i32));
+            a!(self, vfmadd231ps(xmm0, xmm1, xmm2));
+            a!(self, vzeroupper());
+            a!(self, movdqa(xmm3, xmm0));
+            a!(self, cmpps(xmm3, xmm0, 3));
+            a!(self, movmskps(eax, xmm3));
+            a!(self, test(eax, eax));
+            a!(self, jne(slow));
+            self.vfin(rd, q);
+            a!(self, jmp(done));
+            self.u.a.set_label(&mut slow).unwrap();
+            self.fallback(insn);
+            self.u.a.set_label(&mut done).unwrap();
+            a!(self, nop());
+            self.u.rc = saved_rc;
+            self.u.rc_frozen = saved_frozen;
+            return true;
+        }
+
         // ---- Advanced SIMD three same: logic, add/sub, compares ----
         if insn & 0x9F20_0400 == 0x0E20_0400 {
             let u = bit(insn, 29) != 0;
