@@ -38,7 +38,6 @@ pub static JIT_SWITCHES: &[JitSwitch] = &[
     JitSwitch { id: "JIT-009", env: "MACLATOR_JIT_VERIFY", kind: SwitchKind::Presence, affects_codegen: true, flag_bit: Some(13), desc: "verify mode: no internal jumps (presence-only, even =0 means on)" },
     JitSwitch { id: "JIT-010", env: "MACLATOR_JIT_DISABLE", kind: SwitchKind::List, affects_codegen: true, flag_bit: Some(14), desc: "route instruction classes to the interpreter (dpimm/branch/ldst/dpreg/...)" },
     JitSwitch { id: "JIT-011", env: "MACLATOR_JIT_OBJC_FASTPATH", kind: SwitchKind::Bool { default_on: true }, affects_codegen: true, flag_bit: Some(12), desc: "inline objc_msgSend method-cache probe (default on; disable with =0)" },
-    JitSwitch { id: "JIT-012", env: "MACLATOR_JIT_INTERP_AFTER_SECS", kind: SwitchKind::Numeric { default: 10 }, affects_codegen: false, flag_bit: None, desc: "alacritty-style hybrid tiering: seconds of eager JIT before switching to interpreter-first" },
 ];
 
 // Compile-time invariants: unique flag bits (< 32), affects_codegen == flag_bit.is_some(),
