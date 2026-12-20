@@ -12,7 +12,11 @@ clang -arch x86_64 -dynamiclib -fobjc-arc -O2 -framework Foundation -framework M
   -install_name @rpath/libmclbridge.dylib mclbridge.m -o $OUT/libmclbridge.dylib
 clang -arch arm64 -dynamiclib -fno-objc-arc -O2 -framework Foundation -framework Metal -framework IOSurface \
   -install_name @rpath/libmclmetal.dylib mclmetal.m -o $OUT/libmclmetal.dylib
-codesign -f -s - $OUT/libmclbridge.dylib $OUT/libmclmetal.dylib
+# libmclgui.dylib   arm64 guest shim for the window display chain (gui-window-show-chain);
+#                   diagnostic-only unless MACLATOR_GUI_FIX=1. Independent of the Metal bridge.
+clang -arch arm64 -dynamiclib -fno-objc-arc -O2 -framework Foundation -framework AppKit -framework QuartzCore -framework OpenGL \
+  -install_name @rpath/libmclgui.dylib mclgui.m -o $OUT/libmclgui.dylib
+codesign -f -s - $OUT/libmclbridge.dylib $OUT/libmclmetal.dylib $OUT/libmclgui.dylib
 if [ "$(uname -m)" = arm64 ]; then
   clang -arch arm64 -c -fobjc-arc -O2 -DMCL_LOOPBACK mclbridge.m -o $OUT/bridge_loop.o
   clang -arch arm64 -c -fno-objc-arc -O2 -DMCL_LOOPBACK mclmetal.m -o $OUT/shim_loop.o

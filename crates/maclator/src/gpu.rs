@@ -48,17 +48,52 @@ pub fn shim_path() -> Option<String> {
     find(SHIM_NAME).map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Add the shim to the guest's DYLD_INSERT_LIBRARIES.
-pub fn inject(envp: &mut Vec<String>) -> bool {
-    let Some(shim) = shim_path() else { return false };
+/// GUI window-show shim (`libmclgui.dylib`, arm64, guest side). Independent of the Metal
+/// bridge: it is injected whenever MACLATOR_GUI_FIX or MACLATOR_GUI_DEBUG asks for it, so the
+/// window-show chain can be diagnosed/fixed without enabling the Metal bridge (design D3).
+const GUI_SHIM_NAME: &str = "libmclgui.dylib";
+
+/// Read one MACLATOR_GUI_* switch as an on/off value. Only "1", "true" and "on" enable it, so
+/// that "0" (and anything else) is a definite off rather than a stale export.
+pub fn gui_switch(name: &str) -> bool {
+    std::env::var(name).ok().map(|v| matches!(v.trim(), "1" | "true" | "on")).unwrap_or(false)
+}
+
+/// True when the GUI window-show shim should be injected (fix or debug requested).
+pub fn gui_shim_wanted() -> bool {
+    gui_switch("MACLATOR_GUI_FIX") || gui_switch("MACLATOR_GUI_DEBUG")
+}
+
+pub fn gui_shim_path() -> Option<String> {
+    find(GUI_SHIM_NAME).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Add the GUI window-show shim to the guest's DYLD_INSERT_LIBRARIES. Appends to the existing
+/// list (the Metal shim, if any, stays first) so both shims can coexist. Returns false only when
+/// the shim was requested but is not installed.
+pub fn inject_gui(envp: &mut Vec<String>) -> bool {
+    let Some(shim) = gui_shim_path() else { return false };
+    add_insert_library(envp, &shim);
+    true
+}
+
+/// Append one dylib to DYLD_INSERT_LIBRARIES in the guest environment, creating the variable if
+/// absent and avoiding duplicates. Shared by the Metal and GUI shims.
+fn add_insert_library(envp: &mut Vec<String>, shim: &str) {
     if let Some(e) = envp.iter_mut().find(|e| e.starts_with("DYLD_INSERT_LIBRARIES=")) {
-        if !e.contains(&shim) {
+        if !e.contains(&format!(":{shim}")) && !e.ends_with(&format!("={shim}")) {
             e.push(':');
-            e.push_str(&shim);
+            e.push_str(shim);
         }
     } else {
         envp.push(format!("DYLD_INSERT_LIBRARIES={shim}"));
     }
+}
+
+/// Add the shim to the guest's DYLD_INSERT_LIBRARIES.
+pub fn inject(envp: &mut Vec<String>) -> bool {
+    let Some(shim) = shim_path() else { return false };
+    add_insert_library(envp, &shim);
     if let Some(dir) = find(BRIDGE_NAME) {
         if !envp.iter().any(|e| e.starts_with("MACLATOR_GPU_BRIDGE=")) {
             envp.push(format!("MACLATOR_GPU_BRIDGE={}", dir.to_string_lossy()));

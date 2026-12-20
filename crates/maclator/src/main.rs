@@ -357,12 +357,18 @@ fn main() {
     }
 
     let mut envp: Vec<String> = std::env::vars()
-        .filter(|(k, _)| !k.starts_with("MACLATOR_") || matches!(k.as_str(), "MACLATOR_DUMP_ON_FAULT" | "MACLATOR_GPU_BRIDGE" | "MACLATOR_JIT_THRESHOLD" | "MACLATOR_STATS" | "MACLATOR_FALLBACK_HIST"))
+        .filter(|(k, _)| !k.starts_with("MACLATOR_") || matches!(k.as_str(), "MACLATOR_DUMP_ON_FAULT" | "MACLATOR_GPU_BRIDGE" | "MACLATOR_JIT_THRESHOLD" | "MACLATOR_STATS" | "MACLATOR_FALLBACK_HIST" | "MACLATOR_GUI_FIX" | "MACLATOR_GUI_DEBUG"))
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
 
     if gpu_active && !gpu::inject(&mut envp) {
         eprintln!("maclator: GPU bridge: libmclmetal.dylib not found (looked next to maclator, in ./gpu, ~/.maclator/gpu, $MACLATOR_GPU_DIR)");
+    }
+    // Window-show shim (gui-window-show-chain). Deliberately independent of gpu_active: the
+    // fix/diagnosis must work for apps that do not use (or are not auto-detected for) the
+    // Metal bridge.
+    if gpu::gui_shim_wanted() && !gpu::inject_gui(&mut envp) {
+        eprintln!("maclator: GUI shim: libmclgui.dylib not found (looked next to maclator, in ./gpu, ~/.maclator/gpu, $MACLATOR_GPU_DIR)");
     }
     if std::env::var_os("MACLATOR_TRACE_FILE").is_some() {
         unsafe {
