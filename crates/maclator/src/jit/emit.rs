@@ -2988,26 +2988,62 @@ impl<'a> E<'a> {
             return true;
         }
 
-        // ---- Across lanes: UMINV / UMAXV on bytes ----
-        if insn & 0x9F3E_0C00 == 0x0E30_0800 && bits(insn, 23, 22) == 0 && bit(insn, 29) == 1 {
+        // ---- Across lanes: UMINV / UMAXV (unsigned, size B/H/S) ----
+        if insn & 0x9F3E_0C00 == 0x0E30_0800 && bit(insn, 29) == 1 && bits(insn, 23, 22) != 3 {
             let opc = bits(insn, 16, 12);
             if opc != 0b11010 && opc != 0b01010 {
                 return false;
             }
+            let size = bits(insn, 23, 22);
+            // size==2 (4S) requires Q==1 per the encoding rules (decoder enforces it).
             self.vld(xmm0, rn, q);
-            let shifts: &[i32] = if q { &[8, 4, 2, 1] } else { &[4, 2, 1] };
-            for &sh in shifts {
+            let lanes_bytes: u32 = if q { 16 } else { 8 };
+            let eb = 1u32 << size;
+            let mut sh = eb;
+            while sh < lanes_bytes {
                 a!(self, movdqa(xmm1, xmm0));
-                a!(self, psrldq(xmm1, sh));
-                if opc == 0b11010 {
-                    a!(self, pminub(xmm0, xmm1));
-                } else {
-                    a!(self, pmaxub(xmm0, xmm1));
+                a!(self, psrldq(xmm1, sh as i32));
+                match (size, opc) {
+                    (0, 0b11010) => a!(self, pminub(xmm0, xmm1)),
+                    (0, _) => a!(self, pmaxub(xmm0, xmm1)),
+                    (1, 0b11010) => a!(self, pminuw(xmm0, xmm1)),
+                    (1, _) => a!(self, pmaxuw(xmm0, xmm1)),
+                    (2, 0b11010) => a!(self, pminud(xmm0, xmm1)),
+                    (2, _) => a!(self, pmaxud(xmm0, xmm1)),
+                    _ => unreachable!(),
                 }
+                sh <<= 1;
             }
             a!(self, movd(eax, xmm0));
-            a!(self, movzx(eax, al));
+            match size {
+                0 => a!(self, movzx(eax, al)),
+                1 => a!(self, movzx(eax, ax)),
+                _ => (),
+            }
             self.vst_rax(rd, false);
+            return true;
+        }
+
+        // ---- TBL (single 16-byte register table, len==0) ----
+        if (insn >> 24) & 0x1F == 0b01110
+            && bits(insn, 22, 19) == 0
+            && bits(insn, 14, 13) == 0
+            && (insn & 0x0000_8C00) == 0
+            && bit(insn, 12) == 0
+            && insn & 0xB000_0000 == 0
+        {
+            let qq = bit(insn, 30) != 0;
+            // vd[i] = table[idx[i]] if idx[i] < 16 else 0
+            self.vld(xmm0, rn, true); // table is always 16 bytes (even when Q==0)
+            self.vld(xmm1, rm, qq); // indices
+            a!(self, pxor(xmm2, xmm2));
+            a!(self, movdqa(xmm3, xmm1));
+            self.vconst(xmm4, 0x0F0F_0F0F_0F0F_0F0F);
+            a!(self, psubusb(xmm3, xmm4));
+            a!(self, pcmpeqb(xmm3, xmm2)); // 0xFF where index <= 15
+            a!(self, pshufb(xmm0, xmm1));
+            a!(self, pand(xmm0, xmm3));
+            self.vfin(rd, qq);
             return true;
         }
 
