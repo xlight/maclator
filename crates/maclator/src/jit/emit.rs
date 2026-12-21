@@ -3782,6 +3782,18 @@ impl<'a> E<'a> {
             return true;
         }
 
+        // ---- EXT (Advanced SIMD extract, byte-aligned) ----
+        if insn & 0xFFF8_9F18 == 0x6E00_0000 {
+            let imm = bits(insn, 14, 11);
+            self.vld(xmm0, rn, q);
+            self.vld(xmm1, rm, q);
+            a!(self, movdqa(xmm2, xmm1));
+            a!(self, palignr(xmm2, xmm0, imm as i32));
+            a!(self, movdqa(xmm0, xmm2));
+            self.vfin(rd, q);
+            return true;
+        }
+
         // ---- UCVTF (vector + scalar, unsigned integer, 32-bit) ----
         if insn & 0xEFBF_FC00 == 0x6E21_D800 {
             let scalar = bit(insn, 28) != 0;
