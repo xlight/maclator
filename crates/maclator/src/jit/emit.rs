@@ -2773,6 +2773,32 @@ impl<'a> E<'a> {
             return true;
         }
 
+        // ---- CMEQ (immediate) / FCMLT (zero): two-register misc compare-to-zero ----
+        if bit(insn, 21) == 1 && bit(insn, 10) == 0 && bits(insn, 11, 10) != 0 && bits(insn, 20, 17) == 0 && bit(insn, 29) == 0 && bits(insn, 16, 12) == 0b01001 {
+            let size = bits(insn, 23, 22);
+            let scalar = bit(insn, 28) == 1;
+            self.vld(xmm0, rn, q);
+            a!(self, pxor(xmm1, xmm1));
+            match size {
+                0 => a!(self, pcmpeqb(xmm0, xmm1)),
+                1 => a!(self, pcmpeqw(xmm0, xmm1)),
+                2 => a!(self, pcmpeqd(xmm0, xmm1)),
+                _ => a!(self, pcmpeqq(xmm0, xmm1)),
+            }
+            if scalar { a!(self, movd(eax, xmm0)); self.vst_rax(rd, false); } else { self.vfin(rd, q); }
+            return true;
+        }
+        if bit(insn, 21) == 1 && bit(insn, 10) == 0 && bits(insn, 11, 10) != 0 && bits(insn, 20, 17) == 0 && bit(insn, 29) == 0 && bits(insn, 16, 12) == 0b01110 {
+            let sz = bits(insn, 23, 22);
+            if sz != 0b10 && sz != 0b11 { return false; }
+            let scalar = bit(insn, 28) == 1;
+            self.vld(xmm0, rn, q);
+            a!(self, pxor(xmm1, xmm1));
+            if sz == 0b11 { a!(self, cmppd(xmm0, xmm1, 1)); } else { a!(self, cmpps(xmm0, xmm1, 1)); }
+            if scalar { a!(self, movd(eax, xmm0)); self.vst_rax(rd, false); } else { self.vfin(rd, q); }
+            return true;
+        }
+
         // ---- ZIP1/ZIP2/TRN1/TRN2 (Advanced SIMD permute) ----
         if ((insn >> 10) & 0b000100011) == 0b000000010 && ((insn >> 28) & 0b1011) == 0 && bits(insn, 22, 19) == 0 && bit(insn, 24) == 0 {
             let opcode = bits(insn, 14, 12);
