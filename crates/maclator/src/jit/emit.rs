@@ -2773,6 +2773,54 @@ impl<'a> E<'a> {
             return true;
         }
 
+        // ---- SCVTF (integer -> float, u=0 opcode 29) and NEG (u=1 opcode 0b01011) ----
+        if bit(insn, 21) == 1 && bit(insn, 10) == 0 && bits(insn, 11, 10) != 0 && bits(insn, 20, 17) == 0 && bit(insn, 29) == 0 && bits(insn, 16, 12) == 0b11101 {
+            let scalar = bit(insn, 28) == 1;
+            let sz = bit(insn, 22) == 1;
+            if scalar {
+                if sz {
+                    a!(self, mov(rax, qword_ptr(r15 + voff(rn))));
+                    a!(self, pxor(xmm0, xmm0));
+                    a!(self, cvtsi2sd(xmm0, rax));
+                    a!(self, movq(rax, xmm0));
+                    self.vst_rax(rd, false);
+                } else {
+                    a!(self, mov(eax, dword_ptr(r15 + voff(rn))));
+                    a!(self, pxor(xmm0, xmm0));
+                    a!(self, cvtsi2ss(xmm0, eax));
+                    a!(self, movd(eax, xmm0));
+                    self.vst_rax(rd, false);
+                }
+                return true;
+            }
+            if !sz { return false; } // S vector already handled by the SCVTF block below
+            a!(self, pxor(xmm0, xmm0));
+            a!(self, mov(rax, qword_ptr(r15 + voff(rn))));
+            a!(self, cvtsi2sd(xmm0, rax));
+            if q {
+                a!(self, pxor(xmm1, xmm1));
+                a!(self, mov(rax, qword_ptr(r15 + voff(rn) + 8)));
+                a!(self, cvtsi2sd(xmm1, rax));
+                a!(self, movlhps(xmm0, xmm1));
+            }
+            self.vfin(rd, q);
+            return true;
+        }
+        if bit(insn, 21) == 1 && bit(insn, 10) == 0 && bits(insn, 11, 10) != 0 && bits(insn, 20, 17) == 0 && bit(insn, 29) == 1 && bits(insn, 16, 12) == 0b01011 {
+            let size = bits(insn, 23, 22);
+            self.vld(xmm0, rn, q);
+            a!(self, pxor(xmm1, xmm1));
+            match size {
+                0 => a!(self, psubb(xmm1, xmm0)),
+                1 => a!(self, psubw(xmm1, xmm0)),
+                2 => a!(self, psubd(xmm1, xmm0)),
+                _ => a!(self, psubq(xmm1, xmm0)),
+            }
+            a!(self, movdqa(xmm0, xmm1));
+            self.vfin(rd, q);
+            return true;
+        }
+
         // ---- CMEQ (immediate) / FCMLT (zero): two-register misc compare-to-zero ----
         if bit(insn, 21) == 1 && bit(insn, 10) == 0 && bits(insn, 11, 10) != 0 && bits(insn, 20, 17) == 0 && bit(insn, 29) == 0 && bits(insn, 16, 12) == 0b01001 {
             let size = bits(insn, 23, 22);
