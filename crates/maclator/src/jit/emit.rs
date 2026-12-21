@@ -2838,7 +2838,15 @@ impl<'a> E<'a> {
                 2 => a!(self, pcmpeqd(xmm0, xmm1)),
                 _ => a!(self, pcmpeqq(xmm0, xmm1)),
             }
-            if scalar { a!(self, movd(eax, xmm0)); self.vst_rax(rd, false); } else { self.vfin(rd, q); }
+            if scalar {
+                match size {
+                    0 => { a!(self, movd(eax, xmm0)); a!(self, and(eax, 0xff)); }
+                    1 => { a!(self, movd(eax, xmm0)); a!(self, and(eax, 0xffff)); }
+                    2 => a!(self, movd(eax, xmm0)),
+                    _ => a!(self, movq(rax, xmm0)),
+                }
+                self.vst_rax(rd, false);
+            } else { self.vfin(rd, q); }
             return true;
         }
         if bit(insn, 21) == 1 && bit(insn, 10) == 0 && bits(insn, 11, 10) != 0 && bits(insn, 20, 17) == 0 && bit(insn, 29) == 0 && bits(insn, 16, 12) == 0b01110 {
@@ -2848,7 +2856,10 @@ impl<'a> E<'a> {
             self.vld(xmm0, rn, q);
             a!(self, pxor(xmm1, xmm1));
             if sz == 0b11 { a!(self, cmppd(xmm0, xmm1, 1)); } else { a!(self, cmpps(xmm0, xmm1, 1)); }
-            if scalar { a!(self, movd(eax, xmm0)); self.vst_rax(rd, false); } else { self.vfin(rd, q); }
+            if scalar {
+                if sz == 0b11 { a!(self, movq(rax, xmm0)); } else { a!(self, movd(eax, xmm0)); }
+                self.vst_rax(rd, false);
+            } else { self.vfin(rd, q); }
             return true;
         }
 

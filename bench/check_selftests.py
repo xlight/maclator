@@ -41,6 +41,11 @@ PHASE2_CLASSES = [
     ("effffc00:4ea0e800", "fcmlt", True),
     ("efbffc00:4e21d800", "scvtf", True),
     ("ffffffde:6ea0b800", "neg", True),
+    ("fffffc00:5e209800", "cmeq_b_scalar", True),
+    ("fffffc00:5e609800", "cmeq_h_scalar", True),
+    ("fffffc00:5ee09800", "cmeq_d_scalar", True),
+    ("fffffc00:5ee0e800", "fcmlt_d_scalar", True),
+    ("fffffc00:5ea0e800", "fcmlt_s_scalar", True),
 ]
 
 for cls in CLASSES:
