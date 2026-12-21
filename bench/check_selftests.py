@@ -19,6 +19,25 @@ SIMD_CLASSES = [
     ("BFF8FC00:0E000000", "tbl_16b"),
 ]
 
+# jit-glvm-simd-coverage Phase 2: (mask, name, expect_native)
+# expect_native=False for guarded-slow-path handlers: selftest native counter is 0 by construction
+PHASE2_CLASSES = [
+    ("ffe0fd00:4e20cc00", "fmla_3same_s", False),
+    ("ffe0fd00:4e60cc00", "fmla_3same_d", False),
+    ("ffdff798:4f801000", "fmla_byelem_s", False),
+    ("EFFFFC00:6E21D800", "ucvtf_s", True),
+    ("fff89f18:6e000000", "ext", True),
+    ("bfc0f400:f809000", "fmul_s", True),
+    ("bf60fc00:e20c400", "fmaxnm", False),
+    ("fec0fc00:e803800", "zip1", True),
+    ("fec0fc00:e807800", "zip2", True),
+    ("fec0fc00:4e806800", "trn2", True),
+    ("bf7ffc00:0e209800", "cmeq_imm", True),
+    ("effffc00:4ea0e800", "fcmlt", True),
+    ("efbffc00:4e21d800", "scvtf", True),
+    ("ffffffde:6ea0b800", "neg", True),
+]
+
 for cls in CLASSES:
     p = subprocess.run([BIN, "--selftest-jit", cls, "100"], capture_output=True, text=True, timeout=180)
     out = p.stdout + p.stderr
@@ -30,5 +49,15 @@ for cls, name in SIMD_CLASSES:
     m = re.search(r"native=(\d+)", out)
     assert p.returncode == 0 and "mismatch=0" in out and m and int(m.group(1)) > 0, f"{name}: rc={p.returncode} {out[-200:]}"
 
+for cls, name, expect_native in PHASE2_CLASSES:
+    p = subprocess.run([BIN, "--selftest-jit", cls, "100"], capture_output=True, text=True, timeout=180)
+    out = p.stdout + p.stderr
+    m = re.search(r"native=(\d+)", out)
+    ok = p.returncode == 0 and "mismatch=0" in out and m is not None
+    if expect_native:
+        ok = ok and int(m.group(1)) > 0
+    assert ok, f"{name}: rc={p.returncode} {out[-200:]}"
+
 print(f"PASS: {len(CLASSES)} JIT selftests mismatch=0 (base-supported)")
 print(f"PASS: {len(SIMD_CLASSES)} SIMD selftests mismatch=0 native>0 (glvm-simd-coverage)")
+print(f"PASS: {len(PHASE2_CLASSES)} PHASE2 selftests mismatch=0 (glvm-simd-coverage)")

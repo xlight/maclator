@@ -369,7 +369,9 @@ fn translate_inner(pc: u64) -> u64 {
     let mut g = BLOCKS.write().unwrap();
     g.get_or_insert_with(FastMap::default).insert(pc, at);
     drop(g);
-    if std::env::var_os("MACLATOR_JITMAP").is_some() && STATS_BLOCKS.load(Ordering::Relaxed) % 256 == 0 {
+    if JITMAP_REQ.swap(false, std::sync::atomic::Ordering::Relaxed)
+        || (std::env::var_os("MACLATOR_JITMAP").is_some() && STATS_BLOCKS.load(Ordering::Relaxed) % 256 == 0)
+    {
         dump_jit_map();
     }
     at
@@ -385,7 +387,14 @@ pub fn host_end_of(host: u64) -> Option<u64> {
 }
 
 /// 4.1a debug dump: host [start,end) <-> guest block entry map.
-/// MACLATOR_JITMAP=1 enables periodic dumps; SIGUSR2 also triggers one.
+/// MACLATOR_JITMAP=1 enables periodic dumps; SIGUSR2 sets JITMAP_REQ (async-signal-safe)
+/// and the next translate dumps it — never take a lock inside the signal handler.
+pub static JITMAP_REQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_jit_map() {
+    JITMAP_REQ.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn dump_jit_map() {
     let path = format!("/tmp/maclator-jitmap-{}.txt", std::process::id());
     let mut out = String::new();
@@ -399,7 +408,8 @@ pub fn dump_jit_map() {
             }
         }
     }
-    let _ = std::fs::write(path, out);
+    let tmp = format!("{path}.tmp");
+    if std::fs::write(&tmp, out).is_ok() { let _ = std::fs::rename(&tmp, &path); }
 }
 
 /// Drop the translations built from guest code in [addr, addr+len) (self-modifying code,
