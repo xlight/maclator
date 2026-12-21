@@ -2827,7 +2827,7 @@ impl<'a> E<'a> {
         }
 
         // ---- CMEQ (immediate) / FCMLT (zero): two-register misc compare-to-zero ----
-        if bit(insn, 21) == 1 && bit(insn, 10) == 0 && bits(insn, 11, 10) != 0 && bits(insn, 20, 17) == 0 && bit(insn, 29) == 0 && bits(insn, 16, 12) == 0b01001 {
+        if insn & 0xAF3F_FC00 == 0x0E20_9800 {
             let size = bits(insn, 23, 22);
             let scalar = bit(insn, 28) == 1;
             self.vld(xmm0, rn, q);
@@ -2849,7 +2849,7 @@ impl<'a> E<'a> {
             } else { self.vfin(rd, q); }
             return true;
         }
-        if bit(insn, 21) == 1 && bit(insn, 10) == 0 && bits(insn, 11, 10) != 0 && bits(insn, 20, 17) == 0 && bit(insn, 29) == 0 && bits(insn, 16, 12) == 0b01110 {
+        if insn & 0xAF3F_FC00 == 0x0E20_E800 {
             let sz = bits(insn, 23, 22);
             if sz != 0b10 && sz != 0b11 { return false; }
             let scalar = bit(insn, 28) == 1;
