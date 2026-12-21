@@ -2773,6 +2773,40 @@ impl<'a> E<'a> {
             return true;
         }
 
+        // ---- ZIP1/ZIP2/TRN1/TRN2 (Advanced SIMD permute) ----
+        if ((insn >> 10) & 0b000100011) == 0b000000010 && ((insn >> 28) & 0b1011) == 0 && bits(insn, 22, 19) == 0 && bit(insn, 24) == 0 {
+            let opcode = bits(insn, 14, 12);
+            let size = bits(insn, 23, 22);
+            if size == 3 && !q { return false; }
+            if opcode == 3 || opcode == 7 {
+                self.vld(xmm0, rn, q);
+                self.vld(xmm1, rm, q);
+                if opcode == 7 {
+                    let sh = if q { 8 } else { 4 };
+                    a!(self, psrldq(xmm0, sh));
+                    a!(self, psrldq(xmm1, sh));
+                }
+                match size {
+                    0 => a!(self, punpcklbw(xmm0, xmm1)),
+                    1 => a!(self, punpcklwd(xmm0, xmm1)),
+                    2 => a!(self, punpckldq(xmm0, xmm1)),
+                    _ => a!(self, punpcklqdq(xmm0, xmm1)),
+                }
+                self.vfin(rd, q);
+                return true;
+            }
+            if size == 2 && (opcode == 2 || opcode == 6) {
+                self.vld(xmm0, rn, q);
+                self.vld(xmm1, rm, q);
+                a!(self, pshufd(xmm0, xmm0, if opcode == 2 { 0x88 } else { 0xDD }));
+                a!(self, pshufd(xmm1, xmm1, if opcode == 2 { 0x88 } else { 0xDD }));
+                a!(self, punpckldq(xmm0, xmm1));
+                self.vfin(rd, q);
+                return true;
+            }
+            return false;
+        }
+
         // ---- FMAXNM / FMINNM (vector three-same, FP32) ----
         if insn & 0x9F20_0400 == 0x0E20_0400 && bit(insn, 29) == 0 && bits(insn, 15, 11) == 0b11000 && bit(insn, 22) == 0 {
             let is_max = bit(insn, 23) == 0;
