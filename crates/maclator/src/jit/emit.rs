@@ -2773,6 +2773,49 @@ impl<'a> E<'a> {
             return true;
         }
 
+        // ---- FMAXNM / FMINNM (vector three-same, FP32) ----
+        if insn & 0x9F20_0400 == 0x0E20_0400 && bit(insn, 29) == 0 && bits(insn, 15, 11) == 0b11000 && bit(insn, 22) == 0 {
+            let is_max = bit(insn, 23) == 0;
+            let mut slow = self.new_label();
+            let mut done = self.new_label();
+            self.vld(xmm0, rn, q);
+            self.vld(xmm1, rm, q);
+            a!(self, movdqa(xmm5, xmm0));
+            a!(self, movdqa(xmm6, xmm1));
+            a!(self, movdqa(xmm2, xmm0));
+            a!(self, cmpps(xmm2, xmm0, 3));
+            a!(self, movdqa(xmm3, xmm1));
+            a!(self, cmpps(xmm3, xmm1, 3));
+            a!(self, por(xmm2, xmm3));
+            a!(self, movmskps(eax, xmm2));
+            a!(self, test(eax, eax));
+            a!(self, jne(slow));
+            self.vconst(xmm7, 0x8000_0000_8000_0000);
+            a!(self, movdqa(xmm2, xmm0));
+            a!(self, psrad(xmm2, 31));
+            a!(self, por(xmm2, xmm7));
+            a!(self, pxor(xmm0, xmm2));
+            a!(self, movdqa(xmm3, xmm1));
+            a!(self, psrad(xmm3, 31));
+            a!(self, por(xmm3, xmm7));
+            a!(self, pxor(xmm1, xmm3));
+            a!(self, movdqa(xmm4, xmm0));
+            if is_max { a!(self, pmaxud(xmm0, xmm1)); } else { a!(self, pminud(xmm0, xmm1)); }
+            a!(self, pcmpeqd(xmm4, xmm0));
+            a!(self, movdqa(xmm2, xmm4));
+            a!(self, pand(xmm2, xmm5));
+            a!(self, pandn(xmm4, xmm6));
+            a!(self, por(xmm2, xmm4));
+            a!(self, movdqa(xmm0, xmm2));
+            self.vfin(rd, q);
+            a!(self, jmp(done));
+            self.u.a.set_label(&mut slow).unwrap();
+            self.fallback(insn);
+            self.u.a.set_label(&mut done).unwrap();
+            a!(self, nop());
+            return true;
+        }
+
         // ---- FMUL (vector x indexed element, f32/f64) ----
         if ((insn >> 28) & 0b1001) == 0 && bit(insn, 24) == 1 && bit(insn, 10) == 0 && bit(insn, 29) == 0 && bits(insn, 15, 12) == 0b1001 {
             let size = bits(insn, 23, 22);
