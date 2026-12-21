@@ -686,8 +686,8 @@ pub fn dump_block(words: &[u32]) {
     let h0 = crate::jit::emit::RC_HITS.load(std::sync::atomic::Ordering::Relaxed);
     let m0 = crate::jit::emit::RC_MISSES.load(std::sync::atomic::Ordering::Relaxed);
     let host = translate(page);
-    println!("code_len={}", crate::jit::host_end_of(host).map(|e| e - host).unwrap_or(0));
-    println!("rc_hits={} rc_misses={}", crate::jit::emit::RC_HITS.load(std::sync::atomic::Ordering::Relaxed) - h0, crate::jit::emit::RC_MISSES.load(std::sync::atomic::Ordering::Relaxed) - m0);
+    eprintln!("code_len={}", crate::jit::host_end_of(host).map(|e| e - host).unwrap_or(0));
+    eprintln!("rc_hits={} rc_misses={}", crate::jit::emit::RC_HITS.load(std::sync::atomic::Ordering::Relaxed) - h0, crate::jit::emit::RC_MISSES.load(std::sync::atomic::Ordering::Relaxed) - m0);
     let bytes = unsafe { std::slice::from_raw_parts(host as *const u8, 512) };
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     println!("{hex}");
@@ -701,6 +701,6 @@ pub fn dump_block(words: &[u32]) {
         if instr.is_invalid() { break; }
         out.clear();
         fmt.format(&instr, &mut out);
-        println!("{:08x} {:x} {}", instr.ip(), instr.len(), out);
+        eprintln!("{:08x} {:x} {}", instr.ip(), instr.len(), out);
     }
 }

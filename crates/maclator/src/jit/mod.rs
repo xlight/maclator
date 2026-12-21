@@ -369,7 +369,7 @@ fn translate_inner(pc: u64) -> u64 {
     let mut g = BLOCKS.write().unwrap();
     g.get_or_insert_with(FastMap::default).insert(pc, at);
     drop(g);
-    if std::env::var_os("MACLATOR_JIT_MAP").is_some() && STATS_BLOCKS.load(Ordering::Relaxed) % 256 == 0 {
+    if std::env::var_os("MACLATOR_JITMAP").is_some() && STATS_BLOCKS.load(Ordering::Relaxed) % 256 == 0 {
         dump_jit_map();
     }
     at
@@ -385,7 +385,7 @@ pub fn host_end_of(host: u64) -> Option<u64> {
 }
 
 /// 4.1a debug dump: host [start,end) <-> guest block entry map.
-/// MACLATOR_JIT_MAP=1 enables periodic dumps; SIGUSR2 also triggers one.
+/// MACLATOR_JITMAP=1 enables periodic dumps; SIGUSR2 also triggers one.
 pub fn dump_jit_map() {
     let path = format!("/tmp/maclator-jitmap-{}.txt", std::process::id());
     let mut out = String::new();
