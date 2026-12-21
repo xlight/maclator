@@ -3361,35 +3361,6 @@ impl<'a> E<'a> {
 
         // ---- scalar floating point ----
         let ftype = bits(insn, 23, 22);
-        // ---- FCVT (scalar, between FP precisions) ----
-        if bit(insn, 21) == 1 && bits(insn, 14, 10) == 0b10000 && ftype <= 1 {
-            let opcode = bits(insn, 20, 15);
-            if opcode & 0b111100 == 0b000100 {
-                let to = opcode & 3;
-                let from_double = ftype == 1;
-                if to != 0 && to != 1 { return false; }
-                let to_double = to == 1;
-                if from_double == to_double { return false; }
-                let saved_rc = self.u.rc;
-                let saved_frozen = self.u.rc_frozen;
-                let mut slow = self.new_label();
-                let mut done = self.new_label();
-                self.vld(xmm0, rn, true);
-                if from_double { a!(self, ucomisd(xmm0, xmm0)); } else { a!(self, ucomiss(xmm0, xmm0)); }
-                a!(self, jp(slow));
-                if to_double { a!(self, cvtss2sd(xmm0, xmm0)); } else { a!(self, cvtsd2ss(xmm0, xmm0)); }
-                if to_double { a!(self, movq(rax, xmm0)); } else { a!(self, movd(eax, xmm0)); }
-                self.vst_rax(rd, false);
-                a!(self, jmp(done));
-                self.u.a.set_label(&mut slow).unwrap();
-                self.fallback(insn);
-                self.u.a.set_label(&mut done).unwrap();
-                a!(self, nop());
-                self.u.rc = saved_rc;
-                self.u.rc_frozen = saved_frozen;
-                return true;
-            }
-        }
         // FMADD/FMSUB/FNMADD/FNMSUB. A hardware result can only differ from
         // the reference's NaN selection when it is NaN itself. Check the result
         // before any guest write; all NaNs and non-default FP modes go through
