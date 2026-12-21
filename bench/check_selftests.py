@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """JIT selftests (base kernel-supported classes + jit-glvm-simd-coverage SIMD classes).
 
-Assert mismatch=0 for every class; for the SIMD classes also assert native>0
-(i.e. the handler really is a native JIT path, not helper_interp).
+Assert mismatch=0 for every class. SIMD_CLASSES additionally assert native>0
+(the handler really is a native JIT path, not helper_interp).
+PHASE2_CLASSES carry a per-class expect_native flag: guarded-slow-path handlers
+(fmla x3, fmaxnm) have native==0 by construction and only assert that.
+NOTE: for expect_native=False classes, assert native==0 cannot distinguish
+"handler ok but NaN slow path" from "handler disabled->interp" — coverage
+evidence for those comes from the hist/selftest records (design Round15).
 """
 import os, re, subprocess, sys
 
@@ -56,6 +61,8 @@ for cls, name, expect_native in PHASE2_CLASSES:
     ok = p.returncode == 0 and "mismatch=0" in out and m is not None
     if expect_native:
         ok = ok and int(m.group(1)) > 0
+    else:
+        ok = ok and int(m.group(1)) == 0  # guarded handler: native is 0 by construction
     assert ok, f"{name}: rc={p.returncode} {out[-200:]}"
 
 print(f"PASS: {len(CLASSES)} JIT selftests mismatch=0 (base-supported)")
