@@ -3782,6 +3782,63 @@ impl<'a> E<'a> {
             return true;
         }
 
+        // ---- UCVTF (vector + scalar, unsigned integer, 32-bit) ----
+        if insn & 0xEFBF_FC00 == 0x6E21_D800 {
+            let scalar = bit(insn, 28) != 0;
+            if bit(insn, 22) != 0 {
+                // 64-bit source: ucvtf dN, dN (scalar D only; vector D not handled)
+                if !scalar { return false; }
+                let mut neg = self.new_label();
+                let mut done = self.new_label();
+                a!(self, mov(rax, qword_ptr(r15 + voff(rn))));
+                a!(self, test(rax, rax));
+                a!(self, js(neg));
+                a!(self, cvtsi2sd(xmm0, rax));
+                a!(self, jmp(done));
+                self.u.a.set_label(&mut neg).unwrap();
+                a!(self, mov(rcx, rax));
+                a!(self, shr(rax, 1));
+                a!(self, and(ecx, 1));
+                a!(self, or(rax, rcx));
+                a!(self, cvtsi2sd(xmm0, rax));
+                a!(self, addsd(xmm0, xmm0));
+                self.u.a.set_label(&mut done).unwrap();
+                a!(self, nop());
+                a!(self, movq(rax, xmm0));
+                self.vst_rax(rd, false);
+                return true;
+            }
+            if scalar {
+                a!(self, movd(xmm0, dword_ptr(r15 + voff(rn))));
+            } else {
+                self.vld(xmm0, rn, q);
+            }
+            // unsigned u32 -> f32: select(cvtdq2ps(x) [if x<2^31], cvtdq2ps((x>>1)|(x&1))*2 [if x>=2^31])
+            a!(self, movdqa(xmm1, xmm0));
+            a!(self, psrad(xmm1, 31)); // sign mask
+            a!(self, movdqa(xmm2, xmm0));
+            a!(self, psrld(xmm2, 1));
+            self.vconst(xmm3, 0x0000_0001_0000_0001);
+            a!(self, movdqa(xmm4, xmm0));
+            a!(self, pand(xmm4, xmm3));
+            a!(self, por(xmm2, xmm4));
+            a!(self, cvtdq2ps(xmm2, xmm2));
+            a!(self, addps(xmm2, xmm2));
+            a!(self, cvtdq2ps(xmm0, xmm0));
+            a!(self, movdqa(xmm4, xmm1));
+            a!(self, pand(xmm2, xmm4));
+            a!(self, pandn(xmm4, xmm0));
+            a!(self, por(xmm2, xmm4));
+            a!(self, movdqa(xmm0, xmm2));
+            if scalar {
+                a!(self, movd(eax, xmm0));
+                self.vst_rax(rd, false);
+            } else {
+                self.vfin(rd, q);
+            }
+            return true;
+        }
+
         // ---- SCVTF (vector, integer) ----
         if insn & 0xBFBF_FC00 == 0x0E21_D800 {
             let double = bit(insn, 22) != 0;
