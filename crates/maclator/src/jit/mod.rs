@@ -125,6 +125,7 @@ pub static JIT_ENABLED: AtomicBool = AtomicBool::new(true);
 struct UnitRec {
     entry: u64,
     host: u64,
+    host_end: u64,
     /// Guest byte range [lo, hi) the unit's instructions may come from.
     lo: u64,
     hi: u64,
@@ -360,18 +361,40 @@ fn translate_inner(pc: u64) -> u64 {
     // The last block can run up to MAX_BLOCK_INSNS instructions past its label.
     let hi = hi + (emit::MAX_BLOCK_INSNS as u64 + 1) * 4;
     let id = ix.units.len() as u32;
-    ix.units.push(UnitRec { entry: pc, host: at, lo, hi, alive: true });
+    ix.units.push(UnitRec { entry: pc, host: at, host_end: at + bytes.len() as u64, lo, hi, alive: true });
     for page in (lo >> 14)..=((hi - 1) >> 14) {
         ix.pages.entry(page).or_default().push(id);
     }
     drop(ix_guard);
     let mut g = BLOCKS.write().unwrap();
     g.get_or_insert_with(FastMap::default).insert(pc, at);
+    drop(g);
+    if std::env::var_os("MACLATOR_JIT_MAP").is_some() && STATS_BLOCKS.load(Ordering::Relaxed) % 256 == 0 {
+        dump_jit_map();
+    }
     at
 }
 
 fn lookup_or_translate(pc: u64) -> u64 {
     lookup(pc).unwrap_or_else(|| translate(pc))
+}
+
+/// 4.1a debug dump: host [start,end) <-> guest block entry map.
+/// MACLATOR_JIT_MAP=1 enables periodic dumps; SIGUSR2 also triggers one.
+pub fn dump_jit_map() {
+    let path = format!("/tmp/maclator-jitmap-{}.txt", std::process::id());
+    let mut out = String::new();
+    {
+        let g = INDEX.lock().unwrap();
+        if let Some(ix) = g.as_ref() {
+            for u in ix.units.iter() {
+                if u.alive {
+                    out.push_str(&format!("{:x} {:x} {:x}\n", u.host, u.host_end, u.entry));
+                }
+            }
+        }
+    }
+    let _ = std::fs::write(path, out);
 }
 
 /// Drop the translations built from guest code in [addr, addr+len) (self-modifying code,

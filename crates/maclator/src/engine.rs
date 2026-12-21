@@ -76,6 +76,7 @@ extern "C" fn dump_current(_: i32) {
         );
         libc::write(2, buf.as_ptr() as *const libc::c_void, (n.max(0) as usize).min(buf.len() - 1));
     }
+    crate::jit::dump_jit_map();
 }
 
 pub fn run_thread(cpu: &mut Cpu) {

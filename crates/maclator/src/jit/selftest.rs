@@ -687,4 +687,16 @@ pub fn dump_block(words: &[u32]) {
     let bytes = unsafe { std::slice::from_raw_parts(host as *const u8, 512) };
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     println!("{hex}");
+    use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
+    let mut dec = Decoder::with_ip(64, bytes, host, DecoderOptions::NONE);
+    let mut fmt = NasmFormatter::new();
+    let mut out = String::new();
+    for _ in 0..64 {
+        if !dec.can_decode() { break; }
+        let instr = dec.decode();
+        if instr.is_invalid() { break; }
+        out.clear();
+        fmt.format(&instr, &mut out);
+        println!("{:08x} {:x} {}", instr.ip(), instr.len(), out);
+    }
 }
