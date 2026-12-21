@@ -2773,6 +2773,40 @@ impl<'a> E<'a> {
             return true;
         }
 
+        // ---- FMUL (vector x indexed element, f32/f64) ----
+        if ((insn >> 28) & 0b1001) == 0 && bit(insn, 24) == 1 && bit(insn, 10) == 0 && bit(insn, 29) == 0 && bits(insn, 15, 12) == 0b1001 {
+            let size = bits(insn, 23, 22);
+            let (index, rmx) = match size {
+                0b10 => (((bit(insn, 11)) << 1 | bit(insn, 21)), ((bit(insn, 20)) << 4) | rm),
+                0b11 => (bit(insn, 11), ((bit(insn, 20)) << 4) | rm),
+                _ => return false,
+            };
+            self.vld(xmm0, rn, q);
+            self.vld(xmm2, rmx, true); // interp reads full vq(rm) for the indexed lane
+            if size == 0b11 {
+                a!(self, pshufd(xmm2, xmm2, if index == 0 { 0x44 } else { 0xEE }));
+                a!(self, mulpd(xmm0, xmm2));
+                self.vconst(xmm2, 0xFFF8_0000_0000_0000);
+                a!(self, movdqa(xmm3, xmm0));
+                a!(self, pcmpeqq(xmm3, xmm2));
+                self.vconst(xmm4, 0x7FF8_0000_0000_0000);
+            } else {
+                a!(self, pshufd(xmm2, xmm2, (index * 0x55) as i32));
+                a!(self, mulps(xmm0, xmm2));
+                self.vconst(xmm2, 0xFFC0_0000_FFC0_0000);
+                a!(self, movdqa(xmm3, xmm0));
+                a!(self, pcmpeqd(xmm3, xmm2));
+                self.vconst(xmm4, 0x7FC0_0000_7FC0_0000);
+            }
+            a!(self, movdqa(xmm5, xmm3));
+            a!(self, pandn(xmm5, xmm0));
+            a!(self, pand(xmm3, xmm4));
+            a!(self, por(xmm5, xmm3));
+            a!(self, movdqa(xmm0, xmm5));
+            self.vfin(rd, q);
+            return true;
+        }
+
         // ---- Advanced SIMD three same: logic, add/sub, compares ----
         if insn & 0x9F20_0400 == 0x0E20_0400 {
             let u = bit(insn, 29) != 0;
