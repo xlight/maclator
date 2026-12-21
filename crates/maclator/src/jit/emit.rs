@@ -11,6 +11,9 @@
 //!    instruction; all guest state is in memory, so this is always safe.
 
 use iced_x86::code_asm::*;
+
+pub static RC_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static RC_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 use maclator_core::cpu::off;
 use maclator_core::interp::simd::vfp_expand_imm;
 use std::collections::HashMap;
@@ -374,7 +377,9 @@ macro_rules! a {
 
 impl<'a> E<'a> {
     fn rc_find(&self, n: u32) -> Option<usize> {
-        self.u.rc.reg.iter().position(|&r| r as u32 == n)
+        let r = self.u.rc.reg.iter().position(|&r| r as u32 == n);
+        if r.is_some() { RC_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); } else { RC_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        r
     }
     fn rc_touch(&mut self, s: usize) {
         self.u.rc.tick += 1;

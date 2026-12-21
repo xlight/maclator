@@ -379,6 +379,11 @@ fn lookup_or_translate(pc: u64) -> u64 {
     lookup(pc).unwrap_or_else(|| translate(pc))
 }
 
+pub fn host_end_of(host: u64) -> Option<u64> {
+    let g = INDEX.lock().unwrap();
+    g.as_ref().and_then(|ix| ix.units.iter().find(|u| u.host == host).map(|u| u.host_end))
+}
+
 /// 4.1a debug dump: host [start,end) <-> guest block entry map.
 /// MACLATOR_JIT_MAP=1 enables periodic dumps; SIGUSR2 also triggers one.
 pub fn dump_jit_map() {
