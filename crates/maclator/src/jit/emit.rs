@@ -29,6 +29,7 @@ const _: () = {
 
 pub const HELPER_INTERP: usize = 0;
 pub const HELPER_COMMPAGE: usize = 1;
+pub const HELPER_DCVZVA: usize = 2;
 
 pub const EXIT_CONTINUE: u64 = 0;
 pub const EXIT_SVC: u64 = 1;
@@ -2032,6 +2033,20 @@ impl<'a> E<'a> {
             a!(self, jmp(exit));
             return true;
         }
+        // DC ZVA: handled in-block by a dedicated helper that runs the interpreter's
+        // DC ZVA (identical semantics; keeps the instruction out of the fallback
+        // histogram). A hand-written inline/helper zeroing loop was tried and made
+        // guest malloc loops spin (see design Round23): keep the interp path.
+        if insn & 0xFFFF_FFE0 == 0xD50B_7420 {
+            a!(self, mov(rdi, r15));
+            a!(self, mov(esi, insn));
+            self.mov_imm(rdx, self.pc);
+            a!(self, call(qword_ptr(r15 + off::helper(HELPER_DCVZVA))));
+            self.rc_clear();
+            self.vc_reload();
+            return true;
+        }
+
         // hints (NOP, BTI, PAC*SP, AUT*SP, YIELD...)
         if insn & 0xFFFF_F01F == 0xD503_201F {
             let crm_op2 = bits(insn, 11, 5);

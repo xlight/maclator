@@ -12,7 +12,7 @@ pub mod loop_selftest;
 pub mod budget_flags_selftest;
 pub mod csel_selftest;
 
-use emit::{StubKind, Unit, EXIT_CONTINUE, EXIT_PENDING, EXIT_SVC, HELPER_COMMPAGE, HELPER_INTERP};
+use emit::{StubKind, Unit, EXIT_CONTINUE, EXIT_PENDING, EXIT_SVC, HELPER_COMMPAGE, HELPER_DCVZVA, HELPER_INTERP};
 use iced_x86::BlockEncoderOptions;
 use maclator_core::cpu::Cpu;
 use maclator_core::interp::{self, Exit};
@@ -263,6 +263,12 @@ extern "C" fn helper_interp(cpu: *mut Cpu, insn: u32, pc: u64) -> u64 {
             1
         }
     }
+}
+
+extern "C" fn helper_dczva(cpu: *mut Cpu, insn: u32, pc: u64) -> u64 {
+    let cpu = unsafe { &mut *cpu };
+    cpu.pc = pc;
+    match maclator_core::interp::exec(cpu, insn) { Ok(()) => 0, Err(_) => 1 }
 }
 
 extern "C" fn helper_commpage(addr: u64) -> u64 {
@@ -535,6 +541,7 @@ fn setup_cpu(cpu: &mut Cpu) {
     };
     cpu.helpers[HELPER_INTERP] = helper_interp as usize as u64;
     cpu.helpers[HELPER_COMMPAGE] = helper_commpage as usize as u64;
+    cpu.helpers[HELPER_DCVZVA] = helper_dczva as usize as u64;
     IBTC.with(|t| {
         let mut t = t.borrow_mut();
         if t.is_none() {
