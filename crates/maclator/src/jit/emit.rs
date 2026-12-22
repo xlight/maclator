@@ -2705,6 +2705,21 @@ impl<'a> E<'a> {
         let rm = bits(insn, 20, 16);
         let q = bit(insn, 30) != 0;
 
+        // ---- UMLAL (three different, unsigned long multiply-add, byte -> halfword) ----
+        if insn & 0xFFE0_FC00 == 0x2E20_8000 {
+            self.vld(xmm0, rn, false);
+            self.vld(xmm1, rm, false);
+            self.vld(xmm2, rd, true);
+            a!(self, pxor(xmm3, xmm3));
+            a!(self, punpcklbw(xmm0, xmm3));
+            a!(self, punpcklbw(xmm1, xmm3));
+            a!(self, pmullw(xmm0, xmm1));
+            a!(self, paddw(xmm2, xmm0));
+            a!(self, movdqa(xmm0, xmm2));
+            self.vfin(rd, true);
+            return true;
+        }
+
         // ---- FMLA (three same, FP32/F64): Vd += Vn * Vm ----
         if insn & 0x9F20_0400 == 0x0E20_0400 && bit(insn, 29) == 0 && bit(insn, 23) == 0 && bits(insn, 15, 11) == 0b11001 && native_fma() {
             let saved_rc = self.u.rc;
@@ -3262,6 +3277,17 @@ impl<'a> E<'a> {
             return true;
         }
 
+        // ---- UADDLV (unsigned add long across lanes, byte -> halfword) ----
+        if insn & 0xFFFF_FC00 == 0x2E30_3800 {
+            self.vld(xmm0, rn, false);
+            a!(self, pxor(xmm1, xmm1));
+            a!(self, psadbw(xmm0, xmm1));
+            a!(self, movq(rax, xmm0));
+            a!(self, and(eax, 0xffff));
+            self.vst_rax(rd, false);
+            return true;
+        }
+
         // ---- Across lanes: UMINV / UMAXV (unsigned, size B/H/S) ----
         if insn & 0x9F3E_0C00 == 0x0E30_0800 && bit(insn, 29) == 1 && bits(insn, 23, 22) != 3 {
             let opc = bits(insn, 16, 12);
@@ -3372,6 +3398,35 @@ impl<'a> E<'a> {
 
         // ---- scalar floating point ----
         let ftype = bits(insn, 23, 22);
+        // ---- FCVT (scalar, between FP precisions) ----
+        if bit(insn, 21) == 1 && bits(insn, 14, 10) == 0b10000 && ftype <= 1 {
+            let opcode = bits(insn, 20, 15);
+            if opcode & 0b111100 == 0b000100 {
+                let to = opcode & 3;
+                let from_double = ftype == 1;
+                if to != 0 && to != 1 { return false; }
+                let to_double = to == 1;
+                if from_double == to_double { return false; }
+                let saved_rc = self.u.rc;
+                let saved_frozen = self.u.rc_frozen;
+                let mut slow = self.new_label();
+                let mut done = self.new_label();
+                self.vld(xmm0, rn, true);
+                if from_double { a!(self, ucomisd(xmm0, xmm0)); } else { a!(self, ucomiss(xmm0, xmm0)); }
+                a!(self, jp(slow));
+                if to_double { a!(self, cvtss2sd(xmm0, xmm0)); } else { a!(self, cvtsd2ss(xmm0, xmm0)); }
+                if to_double { a!(self, movq(rax, xmm0)); } else { a!(self, movd(eax, xmm0)); }
+                self.vst_rax(rd, false);
+                a!(self, jmp(done));
+                self.u.a.set_label(&mut slow).unwrap();
+                self.fallback(insn);
+                self.u.a.set_label(&mut done).unwrap();
+                a!(self, nop());
+                self.u.rc = saved_rc;
+                self.u.rc_frozen = saved_frozen;
+                return true;
+            }
+        }
         // FMADD/FMSUB/FNMADD/FNMSUB. A hardware result can only differ from
         // the reference's NaN selection when it is NaN itself. Check the result
         // before any guest write; all NaNs and non-default FP modes go through
