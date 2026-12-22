@@ -557,6 +557,7 @@ impl<'a> E<'a> {
     /// fixed CREG results stay intact. All SETcc/MOV preserve host flags.
     fn flags_add(&mut self) {
         if self.u.dead_flags {
+            DEAD_FLAG_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         if packed_flags() {
@@ -1194,6 +1195,24 @@ impl<'a> E<'a> {
                 }
                 let Some(imm) = decode_logic_imm(n, bits(insn, 15, 10), bits(insn, 21, 16), sf) else { return false };
                 self.ld(rax, rn, false, sf);
+                // x86 AND/OR/XOR take a sign-extended imm32: one instruction instead of
+                // mov imm64 into a scratch register plus the register form.
+                let imm32_ok = sf && (imm as i64) >= i32::MIN as i64 && (imm as i64) <= i32::MAX as i64;
+                if imm32_ok {
+                    match opc {
+                        0 | 3 => a!(self, and(rax, imm as i32)),
+                        1 => a!(self, or(rax, imm as i32)),
+                        _ => a!(self, xor(rax, imm as i32)),
+                    }
+                    if opc == 3 {
+                        self.flags_logic();
+                        self.u.fuse = Some(FuseKind::Logic);
+                        self.stx(rd, rax, false);
+                    } else {
+                        self.stx(rd, rax, true);
+                    }
+                    return true;
+                }
                 self.mov_imm(rcx, imm);
                 if sf {
                     match opc {
