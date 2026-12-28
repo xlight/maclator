@@ -25,7 +25,7 @@ Workspace: `crates/core` (CPU state, interpreter, softfloat, mem), `crates/macla
 - `maclator/iokit.rs` — `mach_msg2` shim: fake Apple-Silicon-only IOKit services
   (`AppleDiagnosticDataAccessReadOnly`), and thread suspend/resume/get_state neutralisation.
 - `maclator/jit/{mod,emit,selftest}.rs` — x86-64 JIT (iced-x86), tiering (interpret cold
-  blocks, translate after `MACLATOR_JIT_THRESHOLD`, default 24), block chaining via patchable
+  blocks, translate after `MACLATOR_JIT_THRESHOLD`, default 96), block chaining via patchable
   slots, per-thread IBTC (32768 entries), per-unit precise invalidation (`INDEX`).
 - `maclator/aot.rs` — persistent translation cache (`MCLAOT05`, 64-byte v2 header, 32-byte index entries); see below.
 - `maclator/engine.rs` — run loop, fault/USR1/USR2 dump handlers. `signals.rs`, `threads.rs`.
