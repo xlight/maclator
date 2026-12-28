@@ -385,6 +385,7 @@ fn main() {
         gpu::preload();
     }
     engine::install_debug_handler();
+    jit::hotblocks::init();
     // Keep host allocations out of the ranges the guest will map with MAP_FIXED.
     loader::reserve_guest_ranges();
     let cp = commpage::CommPage::install();

@@ -11,6 +11,8 @@ pub mod fp_mode_selftest;
 pub mod loop_selftest;
 pub mod budget_flags_selftest;
 pub mod csel_selftest;
+pub mod hotblocks;
+pub mod roles;
 
 use emit::{StubKind, Unit, EXIT_CONTINUE, EXIT_PENDING, EXIT_SVC, HELPER_COMMPAGE, HELPER_DCVZVA, HELPER_INTERP};
 use iced_x86::BlockEncoderOptions;
@@ -126,6 +128,14 @@ struct UnitRec {
     entry: u64,
     host: u64,
     host_end: u64,
+    /// End of the hot path (unit entry to the first exit_label).
+    hot_end: u64,
+    /// Static host instructions in [host, hot_end), decoded with iced_x86.
+    host_insn: u64,
+    /// Guest instructions attached to the block at translation time.
+    guest_insn: u64,
+    /// Deterministic hot-host instruction role counts (roles.rs ROLE_NAMES).
+    roles: [u64; 6],
     /// Guest byte range [lo, hi) the unit's instructions may come from.
     lo: u64,
     hi: u64,
@@ -189,6 +199,9 @@ impl CodeCache {
     }
     pub fn cursor(&self) -> u64 {
         self.code_ptr.load(Ordering::SeqCst)
+    }
+    pub fn base(&self) -> u64 {
+        self.base
     }
     pub fn contains(&self, a: u64) -> bool {
         a >= self.base && a < self.end
@@ -349,6 +362,14 @@ fn translate_inner(pc: u64) -> u64 {
     let bytes = &res.inner.code_buffer;
     let at = cc.alloc(bytes.len() as u64);
     assert_eq!(at, ip, "code cache raced");
+    let hot_end = res
+        .label_ip(&u.exit_label)
+        .map(|x| x.min(at + bytes.len() as u64))
+        .unwrap_or(at + bytes.len() as u64)
+        .max(at);
+    let hot_len = (hot_end - at) as usize;
+    let (role_counts, host_insn) = crate::jit::roles::classify_hot(&bytes[..hot_len]);
+    let guest_insn = u.insns_translated;
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
     let mut ix_guard = INDEX.lock().unwrap();
     let ix = ix_guard.get_or_insert_with(JitIndex::default);
@@ -367,7 +388,18 @@ fn translate_inner(pc: u64) -> u64 {
     // The last block can run up to MAX_BLOCK_INSNS instructions past its label.
     let hi = hi + (emit::MAX_BLOCK_INSNS as u64 + 1) * 4;
     let id = ix.units.len() as u32;
-    ix.units.push(UnitRec { entry: pc, host: at, host_end: at + bytes.len() as u64, lo, hi, alive: true });
+    ix.units.push(UnitRec {
+        entry: pc,
+        host: at,
+        host_end: at + bytes.len() as u64,
+        hot_end,
+        host_insn,
+        guest_insn,
+        roles: role_counts,
+        lo,
+        hi,
+        alive: true,
+    });
     for page in (lo >> 14)..=((hi - 1) >> 14) {
         ix.pages.entry(page).or_default().push(id);
     }
@@ -416,6 +448,24 @@ pub fn dump_jit_map() {
     }
     let tmp = format!("{path}.tmp");
     if std::fs::write(&tmp, out).is_ok() { let _ = std::fs::rename(&tmp, &path); }
+}
+
+/// Read-only unit snapshot used by the opt-in hot-block profiler.  Each tuple
+/// is (host_start, host_end, guest_entry, hot_end, host_insn, guest_insn).
+pub(crate) fn profile_jit_units() -> Vec<(u64, u64, u64, u64, u64, u64, [u64; 6])> {
+    let mut out = Vec::new();
+    let g = INDEX.lock().unwrap();
+    if let Some(ix) = g.as_ref() {
+        for u in ix.units.iter().filter(|u| u.alive) {
+            out.push((u.host, u.host_end, u.entry, u.hot_end, u.host_insn, u.guest_insn, u.roles));
+        }
+    }
+    out
+}
+
+pub(crate) fn profile_code_cache_extents() -> (u64, u64) {
+    let cc = code_cache();
+    (cc.base(), cc.cursor())
 }
 
 /// Drop the translations built from guest code in [addr, addr+len) (self-modifying code,
