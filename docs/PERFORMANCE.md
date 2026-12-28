@@ -14,7 +14,7 @@
 | JIT-005 | MACLATOR_JIT_CSEL_CHAIN | bool | on | yes | 8 | chain consecutive native conditional selects on the producer flags |
 | JIT-006 | MACLATOR_JIT_PACKED_FLAGS | bool | on | yes | 11 | write NZCV with two word stores (packed) instead of four byte stores |
 | JIT-007 | MACLATOR_JIT_LOOP_CACHE | bool | on | yes | 3 | plan a direct self-loop with pinned register mappings |
-| JIT-008 | MACLATOR_JIT_THRESHOLD | numeric | 24 | no | - | interpreter executions before a block is JIT-compiled |
+| JIT-008 | MACLATOR_JIT_THRESHOLD | numeric | 96 | no | - | interpreter executions before a block is JIT-compiled |
 | JIT-009 | MACLATOR_JIT_VERIFY | presence | off | yes | 13 | verify mode: no internal jumps (presence-only, even =0 means on) |
 | JIT-010 | MACLATOR_JIT_DISABLE | list | (empty) | yes | 14 | route instruction classes to the interpreter (dpimm/branch/ldst/dpreg/...) |
 | JIT-011 | MACLATOR_JIT_OBJC_FASTPATH | bool | on | yes | 12 | inline objc_msgSend method-cache probe (disable with =0) |
@@ -74,6 +74,119 @@ bench/run.sh --fail-on-regression             # 有真退化时非零退出（�
 3. **区分空载与带负载**：`--with-load` 会单独存一份基线（`scene=load`），不要拿带负载的结果跟空载基线比。
 
 **退化判定**需要同时满足：相对变化超过阈值（默认 10%）**且**超出本次 CV。只超阈值但落在噪声内的，标「疑似退化（噪声内）」，门禁不会因此失败。
+
+## JIT tiering 阈值（JIT-008）time-to-idle 校准（2026-12-28）
+
+基线 `rebuild-on-base-jit` @ `85ca779`（TRANSLATOR_VERSION 39）。默认值 24→96 的 A/B 用**同一二进制** + `MACLATOR_JIT_THRESHOLD` 覆盖完成（JIT-008 `affects_codegen:false`，env 覆盖后行为完全等价）。
+
+### 环境指纹（本机）
+
+```
+cpu_model=Intel(R) Core(TM) i5-6267U CPU @ 2.90GHz
+phys_cores=2  log_cores=4  memory=16 GiB  macOS=13.7.8
+maclator_path=/tmp/mcl-explore/target/release/maclator
+maclator=d82be348d471292dca67d5ce24ad61c26f535f9a136a9d5f216e41c3129011d2
+aot_state=ok (warm)  aot_dir=~/Library/Caches/Maclator/aot  aot_bytes=1193152
+env_id=1a07bbc9e848  sysroot=~/maclator-sysroot/22G120__Mac14,2
+load average 测量期间 1m≈3.5–4.7（正式验收时须重新记录）
+```
+
+### time-to-idle 定义
+
+- 从 `Popen` 启动 `target/release/maclator --sysroot $SR bench/apps/alacritty/Alacritty.app/Contents/MacOS/alacritty` 的时刻起，每秒执行 `ps -o cputime= -p <pid>`。
+- 记 d_i = cputime_i − cputime_{i-1}；连续 3 次 d_i < 0.15 s 时，取当前墙钟经过时间为 time-to-idle（s），当前累计 cputime 为 CPU time（s）。
+- 单次 120s 上限，超时作废；A/B 两档必须在同一 env / AOT 状态下测量（本机 `aot_state=ok`，两档一致）。
+
+### 复现命令（单次 + 3×3）
+
+```sh
+# 仓库根；测量前先按 bench/run.sh 的协议取得 bench/.run.lock，结束释放
+SR=$HOME/maclator-sysroot/22G120__Mac14,2
+APP=bench/apps/alacritty/Alacritty.app/Contents/MacOS/alacritty
+cat > /tmp/time_to_idle.py <<'PY'
+import os, subprocess, time
+T = os.environ['T']; BIN = './target/release/maclator'; SYS = os.environ['SR']; APP = os.environ['APP']
+def cput(pid):
+    o = subprocess.run(['ps', '-o', 'cputime=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+    if not o: return 0.0
+    a = o.split(':'); return int(a[0]) * 60 + float(a[1]) if len(a) > 1 else float(o)
+e = dict(os.environ, MACLATOR_JIT_THRESHOLD=T)
+for k in ('MACLATOR_GPU', 'MACLATOR_CACHE', 'MACLATOR_STATS', 'MACLATOR_FALLBACK_HIST'): e.pop(k, None)
+p = subprocess.Popen([BIN, '--sysroot', SYS, APP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=e)
+t0 = time.time(); last = cput(p.pid); still = 0
+while time.time() - t0 < 120:
+    time.sleep(1); c = cput(p.pid); d = c - last; last = c
+    still = still + 1 if d < 0.15 else 0
+    if still >= 3: print('T', T, 'time-to-idle', round(time.time() - t0, 2), 'cpu', round(last, 2)); break
+p.kill(); p.wait()
+PY
+SR=$SR APP=$APP T=96 python3 /tmp/time_to_idle.py
+# 3×3 pilot：for r in 1 2 3; do for T in 24 96; do SR=$SR APP=$APP T=$T python3 /tmp/time_to_idle.py; done; done
+# 正式验收用 ABBA 序列 [24,96,96,24]×5（每档 10 次）
+```
+
+### 基线结果（2026-12-28，AOT warm，env_id=1a07bbc9e848）
+
+- pilot 3×3（interleaved）：T=24 → 10.12/9.07/9.08（median 9.08s；CPU 6.32/5.72/5.99 → median 5.99）；T=96 → 8.06/8.08/8.08（median 8.08s；CPU 4.98/4.98/5.07 → median 4.98）。当前负载比 2026-12-27 历史 pilot（10.17/9.10）低，绝对数不可直接对比，但方向一致（约 1s 改善）。
+- 照文档命令的第二轮 3×3 复验：T=24 → 9.08/10.10/9.08；T=96 → 8.12/9.09/9.09（median 9.09s）。pilot 波动大，符合「3×3 不作验收」；正式 ABBA 为准。
+
+### 改后验证（2026-12-28，默认 96）
+
+新二进制 sha256=`ce5d0684c0ce10196c65aff9440e99f72f679e9f4c38316af0fb4f96d9154ef9`（env_id `a4552eca8a65`，AOT warm）。
+
+- `--list-jit-switches` 输出：`JIT-008 ... default=96 affects_codegen=no`。
+- 不设 env、`MACLATOR_STATS=1` 15s：`[maclator] jit:` 35,639 blocks / 2,388.7 ms translating / 1,281,830 block-entries / cold 3,905,880（对照基线 env=96：35,693 / 2,458.6 / 1,281,227 / 3,900,770）→ 默认值确实生效。
+- 启动前设 `MACLATOR_JIT_THRESHOLD=24`：15s `[maclator] jit:` 56,181 blocks / 3,745.5 ms / 849,112 block-entries；3×3 TTI median 9.09s（当前环境与基线 T=24 的 9.105s 一致）。`=96` 覆盖得到 35,684 / 2,401.1 ms，TTI 8.07s。
+- 回退：`MACLATOR_JIT_THRESHOLD=24` 或 revert `switch_registry.rs` 一行。
+- 正式 ABBA（每档 10 次）：
+
+| metric | T=24 | T=96 | 变化 |
+|---|---|---|---|
+| time-to-idle median | 9.105 s | 8.075 s | -1.030 s (-11.3%) |
+| time-to-idle MAD / CV | 0.015 / 0.215% | 0.005 / 0.248% | — |
+| CPU time median | 5.805 s | 5.025 s | -0.780 s (-13.4%) |
+| CPU MAD / CV | 0.045 / 1.217% | 0.035 / 1.101% | — |
+
+- 判定（perf-benchmark 规则镜像）：time-to-idle 相对变化 -11.3% > 10% 且变化 > CV（0.215%/0.248%）→ 成立；CPU 仅作方向性佐证。
+- 15s stats（`[maclator] jit:` 行）：
+
+| T | translated blocks | translating ms | cold-interpreted | block-entries |
+|---|---:|---:|---:|---:|
+| 24 | 56,369 | 3,815.7 | 1,542,246 | 847,747 |
+| 96 | 35,693 | 2,458.6 | 3,900,770 | 1,281,227 |
+
+### 7-app no-AOT 启动路径 A/B（2026-12-28）
+
+命令：`MACLATOR_BIN=$PWD/target/release/maclator python3 bench/threshold_ab.py --repeat 10`（7 个 workload 复用 `check_compat.py`：5 个 CLI `--version` + vscode/dsh 的 `ELECTRON_RUN_AS_NODE=1 -e ...`；`--no-aot`；每个 app 24/96 各 10 次，ABBA；workload 缺失/超时/非 0 退出即失败，不静默跳过）。
+
+| app | T24 median ms | T24 CV% | T96 median ms | T96 CV% | change | verdict |
+|---|---:|---:|---:|---:|---:|---|
+| rg | 707.47 | 5.11 | 636.69 | 1.57 | -10.00% | ok |
+| fd | 812.92 | 4.76 | 722.11 | 8.83 | -11.17% | ok |
+| jq | 697.81 | 10.98 | 632.09 | 6.82 | -9.42% | ok |
+| Chromium | 1408.81 | 4.60 | 1199.60 | 10.66 | -14.85% | ok |
+| codex | 1754.39 | 3.56 | 1629.41 | 11.61 | -7.12% | ok |
+| vscode | 5318.95 | 3.04 | 4404.83 | 2.94 | -17.19% | ok |
+| dsh | 5250.53 | 1.26 | 4266.94 | 5.77 | -18.73% | ok |
+
+结果：7 个 app 全部在 T=96 更快；per-app 回归规则（T96 median 变慢 >10% 且 > T96 本次 CV%）无命中 → PASS（exit 0）。
+运行时并发保护：持 `bench/.run.lock`；第二个 `threshold_ab.py` 实测 exit 3、不写结果；死 pid 的过期锁可由下一实例接管；正常退出释放锁。
+
+### check_compat 与 L0 / startup（2026-12-28）
+
+- `check_compat.py`：`MACLATOR_JIT_THRESHOLD=24` PASS（RC=0）；`=96` PASS（RC=0）。
+- `bench/run.sh --repeat 5`：必须设 `MACLATOR_SYSROOT=~/maclator-sysroot/22G120__Mac14,2`（未设时 00-cpu.sh 会选到 23G93，bench-arm64 segfault；这是本机 sysroot 选择问题）。
+- env-id 含二进制 hash：新二进制 `ce5d…` 的 env-id 为 `a4552eca8a65`，首次运行只记录新基线（TOTAL 3060ms，startup 558ms），不能据此声称无回退。
+- 为做旧→新比较，重建了旧 85ca779 二进制（sha256 `d82be348…`），用 `run.sh --repeat 5` 生成旧基线（env-id `1a07bbc9e848`：TOTAL 3524ms，startup 647ms，n=5）；按 `report.py --env-id` carry-over 语义把旧基线用于新 env-id，再以 `--fail-on-regression` 跑新二进制：**EXIT=0，无退化**；新结果 TOTAL 3079ms，startup 582ms（n=5）。
+- 注意 `bench/run.sh` 尚未透传 `--env-id`；跨二进制比较本次按 report.py 的同一语义手动 carry-over 基线。
+
+### 验收结论
+
+- time-to-idle：-11.3% > 10% 且 > 本次 CV → 改善成立（n=10/档）；CPU time 仅作方向性佐证（-13.4%）。
+- 默认 96 已由 `--list-jit-switches` 与无 env 的 15s stats 验证；`MACLATOR_JIT_THRESHOLD=24` 回到旧阈值。
+- 7 个 app 的无 AOT 启动路径无回退；check_compat 24/96 PASS；L0/startup carry-over 比较无退化；`TRANSLATOR_VERSION` 仍为 39，无 codegen/flag_bit 变更。
+- 回退：`MACLATOR_JIT_THRESHOLD=24` 或 revert `switch_registry.rs` 的 default 一行。
+- 最终门禁（2026-12-28）：`bench/check_all.sh` EXIT=0（含 workspace release tests + 全回归门禁）；`cargo test --workspace` PASS；`openspec validate jit-tiering-threshold --type change --strict` valid。
 
 ## 历史数据（不是当前基线）
 
@@ -666,3 +779,66 @@ VERIFY 模式开销（2026-12-04）：`MACLATOR_JIT_VERIFY=1`（每块单遍、�
 - 修复：alacritty 正常显示（base 内核 JIT 正确）。
 - 门禁：`bench/check_all.sh` 重基线到 base 内核并 **DONE:0 全绿**（纯 fork 专有特性 check_ir_struct/bg_translate/aot_bitmap/switch_matrix 按 N/A+理由计通过；新增 interp↔JIT 差分门禁）。
 - 分发：见 `scripts/maclator.entitlements`（allow-jit / allow-unsigned-executable-memory / allow-dyld-environment-variables / disable-library-validation）。
+
+## JIT/AOT 热 block 剖析与固定 workload 基线（2026-12-28，`jit-block-codegen` task 1.1–1.3）
+
+### Profiling 设施（默认关闭）
+
+- `MACLATOR_HOTBLOCKS=1` 在**进程启动时**显式开启 profiling 模式；关闭时不启动 monitor 线程、不生成/加载 AOT profiling sidecar，SIGUSR2 不做任何 snapshot/map 工作。
+- SIGUSR2 → `/tmp/maclator-hotblocks-<pid>.txt`（`MACLATOR-HOTBLOCKS 3`，tmp+rename）。snapshot 在采样窗口**之后**请求，不落入窗口；每个 unit 给出完整 host 范围（含 stub/cold）、hot boundary、静态 host/guest 指令数与 per-role 计数；snapshot 还带 code cache base/cursor。
+- `bench/hotblocks.py <pid>`：持 `bench/.run.lock` → `sample <pid> <dur> <ms>` → SIGUSR2 → 等待新鲜 snapshot（pid/exe 指纹/seq 握手）→ 按 guest block 归因主线程与其他线程的样本。样本 PC 落在 code cache 范围但不在任何存活 unit 内 → **generated-code gap，窗口无效**；snapshot 缺失/陈旧/不匹配 → 非零退出。
+- 角色（`crates/maclator/src/jit/roles.rs`，iced_x86 结构分类，确定性）：`fixed_prologue_epilogue_budget`、`register_vector_cache`、`flags_nzcv`、`block_boundary_chaining`、`guest_op_lowering`、`other_unclassified`；角色和恒等于 hot host 指令数。
+- AOT per-block 计数由 profiling-on 构建时的 `*.hotblocks` sidecar 提供（FNV-64 绑定 cache 内容）；loader 校验失败/缺失则记 unknown，**不写成 0**。
+- top block 的 guest image/function 用 `ipsw dyld a2s <dyld_shared_cache_arm64e> <unslid>` 解析（`unslid = 0x180000000 + (guest_pc - 0x600000000)`）。
+
+### 固定 workload 基线（task 1.3）
+
+```sh
+# 1) profiling-on warm-up session 构建完整 AOT cache（含 sidecar），然后冻结
+MACLATOR_CACHE=/path/src MACLATOR_HOTBLOCKS=1 MACLATOR_AOT_SYNC=1 ./target/release/maclator --sysroot "$SR" <warm-up app>
+python3 bench/hotblocks_baseline.py freeze --cache-dir /path/src --pinned /path/pinned
+# 2) 每个窗口一个独立 session（alacritty + top，T=96，无 GPU_GL，无 --interp，profiling on）
+python3 bench/hotblocks_baseline.py collect --pinned /path/pinned --collection /path/collection.json
+# 3) ≥3 个 accepted 窗口后聚合
+python3 bench/hotblocks_baseline.py aggregate --collection /path/collection.json
+```
+
+- `freeze`：等后台 AOT builder 静默（无 `.tmp` 且目录 stamp 稳定）→ 复制完整 cache set（`.aot` + `.hotblocks` + `.profile`）到 pinned 目录 → 文件 `0444`/目录 `0555` → 用 `MACLATOR_CACHE=<pinned>` 调 env.sh 验证 `aot_dir`/`aot_files`/`translator_version=39`，写 `PINNED.json`。
+- `collect`：所有 session 以 `MACLATOR_CACHE=<pinned>` + `MACLATOR_NO_AOT_BUILD=1` + `MACLATOR_HOTBLOCKS=1` 启动（`MACLATOR_GPU*` 等变量被剥离），固定 warm-up（默认 20s；要求末段 CPU 率 ≥0.05 且无上升编译突发），按**预注册** load 条件判定（policy v2，2026-12-28 用户放宽）：1m < 1.25×CPU（本机 4 CPU → 5.0）、15m ≤ 4×CPU（仅挡极端）；1m/5m/15m 漂移只记录不拒绝（v1 的 0.5×CPU + 漂移 ≤0.5 在本机从未产生过窗口）；不满足即 discarded 并记录原因。窗口前后 pinned 目录 hash 必须不变。
+- 窗口 active 条件：主线程生成码（JIT/AOT）样本 ≥ 50% 主线程样本；非主线程生成码 ≥ 10% 即 **material → 停止并评审 H/主指标 scope**。
+- `aggregate`：H = 聚合主线程生成码样本的 top100 guest block；`w_i = samples_i / Σ_H`；`W = Σ w_i · host_insn_i`；分层 bootstrap（默认 2000 次，固定 H，窗口内多项式重采样后合并重归一，seed 固定）给出 W 的 95% CI 与半宽；另报窗口间 W 相对极差（阈值 15%）与 H 成员 Jaccard 稳定性。
+- 输出 `bench/baseline/hotblocks-<env-id>.json`（version 1）含：commit/binary sha256/env-id、effective JIT switch 配置、pinned cache set（逐 image path+sha256）、`MACLATOR_NO_AOT_BUILD`、每窗 PID/启动时间/warm-up/top 命令与版本/终端几何/locale/load、逐窗逐块样本数、线程份额、H/weights、块级 guest/host 与 per-role 计数（含分类方法/版本）、W、bootstrap 方法/seed/CI、线程 scope 决策、被丢弃窗口。后续 A/B 必须读同一文件，不能重建 H。
+- `--load-override` 仅供管道演练：保留未满足 load 条件的窗口，但 aggregate 会把这些窗口记入 `load_policy_overridden_windows` 且 status 为 `review_required`，不会成为有效 baseline。
+
+### Baseline 结果（2026-12-28，`bench/baseline/hotblocks-32b9559f4c00.json`）
+
+- binary sha256 `d8261545…`（commit 85ca779 + 未提交 profiling 改动），T=96，11 个 JIT switch 全部默认；pinned AOT cache 9 文件（3 `.aot` + 3 `.hotblocks` + 3 `.profile`），`MACLATOR_NO_AOT_BUILD=1`，env.sh 校验 `aot_dir`/`aot_files`/`translator_version=39` 全通过。
+- 3 个 accepted 独立窗口（PID 36655/36976/37228，各 20s warm-up，`top -l 0`，120×40，`en_US.UTF-8`），load 1m = 3.84 / 3.12 / 4.97（policy v2：1m < 5.0），无 discarded；窗口期间 pinned 目录 hash 稳定、零写入。
+- 每窗主线程生成码份额 97.1–97.5%（JIT 1562–1611 / AOT 75–111 / gap 0）；非主线程生成码 2.5–2.9%（< 10%，不 material；来源 PTY reader 等宿主侧线程）。
+- H = 100 guest block，覆盖主线程生成码样本 52.2%；**W = 140.91**（加权 hot host 指令数/block），95% CI **[134.15, 144.89]**（半宽 5.37 ≈ 3.8%，分层 bootstrap 2000 次，seed 20261228）。窗口间 W = 138.42 / 137.98 / 146.64，相对极差 6.1%（< 15%）；H 成员两两 Jaccard 均值 0.52（交集 65–72/100）——热区是数百块的尾部，top100 成员窗口间有自然流动，权重分布稳定。
+- 加权角色分解：guest_op_lowering 93.25、flags_nzcv 31.45、block_boundary_chaining 12.26、register_vector_cache 2.95、fixed 1.00（和 = W）。
+- H 的 100 块全部符号化：96 块在 `libGLProgrammability.dylib`（`_glvmGetSourceOffsetStride`、`_glvmGetDestOffsetCount`、`_glvmGetOperationSpec`、`_glvmInterpretFPTransformFourInner` 等），其余 `libsystem_platform`/`libsystem_pthread`/`GLRendererFloat`——确认 alacritty+top 的稳态主线程热点是软件 GLSL VM 路径。
+- 复现：同一 collection 重跑 `aggregate` 除 `created_at` 外逐字节一致。后续 A/B（task 2.4）必须读取此文件的 H/weights/pinned cache，不能重建 H。
+
+### 候选 gate 结果（task 1.4，2026-12-28）：NO-GO
+
+`bench/hotblocks_gate.py` 用 `MACLATOR_HOTBLOCKS_CODE` 从同配置 session 导出 H 全部 100 块的**真实 hot host 字节**，以 `maclator --jit-disasm` 拆 sub-role（校验：100/100 块 host_insn 与 snapshot 相等、sub-role 逐块守恒、加权总和 = W）。加权台账：guest 操作本身 62.9%、Xn 经 scratch 访问 spill 槽 12.5%、Vn 经 scratch 5.1%、边界 jcc/jmp 8.7%、NZCV 写回 2.0%、role-1 寄存器缓存 2.1%、固定 prologue/budget 0.7%。
+
+| 候选 | ΔW 上界 | 占 W | 95% CI（分层 bootstrap，seed 20261228） | 结果 |
+|---|---|---|---|---|
+| C1 block boundary / superblock | 0.23 | 0.16% | [0.21, 0.24] | ✗ |
+| C2 register/vector cache 驻留 | 6.56 | 4.65% | [6.14, 6.88] | ✗ |
+| C3 prologue/epilogue/budget 固定成本 | 0 | 0% | — | ✗ |
+| C4 NZCV 写回消除 | 1.72 | 1.22% | [1.59, 1.81] | ✗ |
+
+全部 <10% → **NO-GO**：不选 lever，JIT codegen/生成码零改动；task 1 的只读观测设施保留（默认关闭）。与 `JIT-OPT-PROGRESS.md` R246/R247（superblock 正确版静态 +390、缓存版崩溃）一致：边界固定成本已被 chaining 压到每块 2 条，寄存器缓存可省的只有块内重复加载（~3.5% W）。后续方向：graphics/GLVM 路径（H 的 96/100 块在 `libGLProgrammability`）另立 change。
+
+**NO-GO 验证**：干净 `85ca779` worktree 构建基线 binary，对 H 100 块 `--jit-dump` 比对：`code_len` 100/100 一致、屏蔽 ASLR 页字节后 0 差异；`emit.rs` 零 diff、TV=39、开关数 11=11。profiling-off A/B（ABAB×5）L0 CPU 最差 +0.00%（全部在 CV 噪声底内）、startup −3.6%；JIT selftests mismatch=0；`cargo test --workspace` 绿；bench Python 35/35。
+
+### 限制
+
+- 宿主 load 高或漂移时采集的窗口一律作废；早期 15–27/274 load 下的采样只能作方向性参考，不能作 baseline。
+- profiling 模式下 **SIGUSR2 为 host 保留信号**：guest（如 alacritty）安装自己的 SIGUSR2 handler 不会替换 host 的 snapshot 入口；进程级 SIGUSR2 落在非 guest 线程上也会触发请求（monitor 线程异步写出）。snapshot 用 64 MiB BufWriter 一次写完（alacritty ~51 万 units 约 0.8s；修复前逐行 write 超过 10s，会让握手超时）。
+- 预注册阈值（load/warm-up/variation）只在 bump `BASELINE_VERSION` 时修改；修改后旧 baseline 不可比。
+- KERN_PROCARGS2 读进程环境在本机被 SIP 隐藏，`verify_environ` 通常不可用；启动记录（launch_env）+ pinned 目录 hash 稳定是 profiling/pinned 使用情况的权威证据。
+- 规划主树 `docs/JIT-PERF-NEXT.md`（实施树无此文件）：本节对应其 §9 "交互热区复测" 的正式 baseline 流程；合入主树时在此处与 JIT-PERF-NEXT 交叉引用。

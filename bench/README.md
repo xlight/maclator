@@ -21,6 +21,10 @@ bench/run.sh --repeat 20 --fail-on-regression    # 更多取样 + 门禁
 | `report.py` | 行协议汇总、噪声底、基线对比、回归判定 |
 | `cases/00-cpu.sh` | L0 计算：arm64（模拟）vs x86_64（原生），中位数/倍率/MAD/CV |
 | `cases/30-resources.sh` | L3 资源：窗口内等间隔取样，进程数/RSS/线程/load |
+| `hotblocks.py` | 只读 JIT/AOT 热 block 剖析：`sample` 窗口 → SIGUSR2 新鲜 snapshot（`MACLATOR_HOTBLOCKS=1` 启动时才生成）→ 按 guest block 归因样本/静态 host 指令/角色；`--json` 输出 |
+| `hotblocks_baseline.py` | 固定 workload 热 block 基线（task 1.3）：`freeze`（pinned AOT cache）→ `collect`（独立 session + 预注册 load/warm-up 判定）→ `aggregate`（H=top100、权重、W、分层 bootstrap CI）→ `bench/baseline/hotblocks-<env-id>.json` |
+| `hotblocks_gate.py` | task 1.4 静态候选 gate：读 baseline + `MACLATOR_HOTBLOCKS_CODE` 导出的真实 hot host 字节 → sub-role 台账 → 各候选 ΔW 上界与分层 bootstrap CI → `bench/baseline/gate-<env-id>.json` |
+| `test_hotblocks.py` / `test_hotblocks_baseline.py` / `test_hotblocks_gate.py` | 上述工具的离线 fixture 测试（合成输入，不依赖真实样本） |
 
 `bench.c` 是计算微基准（fib(36)/qsort/sieve/crc32/list/matmul/memops）；**算法与内核集合不动**，保历史可比。
 
