@@ -60,6 +60,112 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Stable 64-bit hash for profile-sidecar cache binding.  This is deliberately
+/// independent of process-randomised hashers (std::collections::hash_map).
+fn fnv64_bytes(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+fn count_guest_insns(pc: u64, read: &dyn Fn(u64) -> Option<u32>) -> u64 {
+    let mut n = 0u64;
+    let mut cur = pc;
+    for _ in 0..emit::MAX_BLOCK_INSNS {
+        match read(cur) {
+            Some(insn) => {
+                n += 1;
+                if emit::is_terminator(insn) {
+                    break;
+                }
+                cur = cur.wrapping_add(4);
+            }
+            None => break,
+        }
+    }
+    n
+}
+
+/// Read the optional profiling sidecar written by build().  Any malformed,
+/// stale or cache-mismatched sidecar returns None (counts remain unknown), and
+/// the loader falls back to range-only AOT units.
+fn parse_aot_sidecar(
+    text: &str,
+    cache_hash: u64,
+    base: u64,
+    code_len: u64,
+    start: u64,
+    end: u64,
+    expected_units: usize,
+) -> Option<Vec<crate::jit::hotblocks::AotProfileUnit>> {
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "MACLATOR-AOT-HOTBLOCKS 2" {
+        return None;
+    }
+    let hash_line = lines.next()?;
+    let mut hp = hash_line.split_whitespace();
+    if hp.next()? != "cache_fnv64" {
+        return None;
+    }
+    if u64::from_str_radix(hp.next()?, 16).ok()? != cache_hash {
+        return None;
+    }
+    let units_line = lines.next()?;
+    let mut up = units_line.split_whitespace();
+    if up.next()? != "units" {
+        return None;
+    }
+    let expected = usize::from_str_radix(up.next()?, 10).ok()?;
+    if expected != expected_units {
+        return None;
+    }
+    let mut units = Vec::with_capacity(expected);
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() != 13 || p[0] != "unit" {
+            return None;
+        }
+        let pc = u64::from_str_radix(p[1], 16).ok()?;
+        let off = u64::from_str_radix(p[2], 16).ok()?;
+        let host_len = u64::from_str_radix(p[3], 16).ok()?;
+        let hot_len = u64::from_str_radix(p[4], 16).ok()?;
+        let host_insn = u64::from_str_radix(p[5], 10).ok()?;
+        let guest_insn = u64::from_str_radix(p[6], 10).ok()?;
+        let mut roles = [0u64; 6];
+        for i in 0..6 {
+            roles[i] = u64::from_str_radix(p[7 + i], 10).ok()?;
+        }
+        if roles.iter().sum::<u64>() != host_insn {
+            return None;
+        }
+        if pc < start || pc >= end || host_len == 0 || hot_len > host_len {
+            return None;
+        }
+        if off.checked_add(host_len)? > code_len {
+            return None;
+        }
+        units.push(crate::jit::hotblocks::AotProfileUnit {
+            pc,
+            host_start: base.wrapping_add(off),
+            host_end: base.wrapping_add(off + host_len),
+            hot_end: Some(base.wrapping_add(off + hot_len)),
+            host_insn: Some(host_insn),
+            guest_insn: Some(guest_insn),
+            roles: Some(roles),
+        });
+    }
+    if units.len() != expected {
+        return None;
+    }
+    Some(units)
+}
+
 /// FNV-1a, enough to name cache files.
 fn fnv(parts: &[&[u8]]) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -311,6 +417,54 @@ fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<us
         f.read_exact(dst)?;
     }
     crate::jit::register_blocks(idx.chunks_exact(16).map(|entry| (rd64(entry, 0), base + rd64(entry, 8))));
+    // Profiling-only per-block host ranges.  A cache chunk contains many guest
+    // blocks; each block owns the code from its own label to the next label
+    // (the last one to the end of the image code).  This does not alter the
+    // on-disk AOT format, generated code, or default (profiling-off) path.
+    if crate::jit::hotblocks::enabled() {
+        let mut fallback = {
+            let mut entries: Vec<(u64, u64)> = idx
+                .chunks_exact(16)
+                .map(|entry| (rd64(entry, 0), rd64(entry, 8)))
+                .collect();
+            entries.sort_by_key(|&(_, off)| off);
+            let mut units = Vec::with_capacity(entries.len());
+            for i in 0..entries.len() {
+                let off = entries[i].1;
+                let next = if i + 1 < entries.len() { entries[i + 1].1 } else { code_len as u64 };
+                if next > off {
+                    units.push(crate::jit::hotblocks::AotProfileUnit {
+                        pc: entries[i].0,
+                        host_start: base + off,
+                        host_end: base + next,
+                        hot_end: None,
+                        host_insn: None,
+                        guest_insn: None,
+                        roles: None,
+                    });
+                }
+            }
+            units
+        };
+        if let Ok(side) = std::fs::read(path.with_extension("hotblocks")) {
+            if let Ok(cache_bytes) = std::fs::read(path) {
+                if let Ok(text) = std::str::from_utf8(&side) {
+                    if let Some(units) = parse_aot_sidecar(
+                        text,
+                        fnv64_bytes(&cache_bytes),
+                        base,
+                        code_len as u64,
+                        start,
+                        end,
+                        n,
+                    ) {
+                        fallback = units;
+                    }
+                }
+            }
+        }
+        crate::jit::hotblocks::record_aot_blocks(fallback);
+    }
     Ok(n)
 }
 
@@ -428,6 +582,8 @@ fn discover(entries: &[u64], start: u64, end: u64, read: &dyn Fn(u64) -> Option<
 
 fn build(img: &Image, profile: &BTreeSet<u64>) -> std::io::Result<()> {
     let read = crate::jit::guest_reader();
+    let profiling = crate::jit::hotblocks::enabled();
+    let mut profile_chunks: Vec<(Vec<(u64, u64)>, u64)> = Vec::new();
     let mut blocks: BTreeSet<u64> = profile.clone();
     if !img.entries.is_empty() {
         blocks.extend(discover(&img.entries, img.start, img.end, &read, 400_000));
@@ -457,10 +613,20 @@ fn build(img: &Image, profile: &BTreeSet<u64>) -> std::io::Result<()> {
             Ok(r) => r,
             Err(_) => continue,
         };
+        let mut chunk_profile_entries: Vec<(u64, u64)> = Vec::new();
         for &pc in chunk {
             if let Ok(ip) = res.label_ip(&u.labels[&pc]) {
                 index.push((pc, ip));
+                if profiling {
+                    chunk_profile_entries.push((pc, ip));
+                }
             }
+        }
+        if profiling {
+            let exit_off = res
+                .label_ip(&u.exit_label)
+                .unwrap_or(base + res.inner.code_buffer.len() as u64);
+            profile_chunks.push((chunk_profile_entries, exit_off));
         }
         code.extend_from_slice(&res.inner.code_buffer);
         while code.len() % 16 != 0 {
@@ -488,12 +654,98 @@ fn build(img: &Image, profile: &BTreeSet<u64>) -> std::io::Result<()> {
     f.write_all(&hdr)?;
     f.write_all(&code)?;
     drop(f);
-    std::fs::rename(tmp, path)?;
+    std::fs::rename(tmp, &path)?;
+    if profiling {
+        // Per-block profile metadata is a sidecar: the AOT cache format,
+        // generated code and TRANSLATOR_VERSION are untouched.  The cache
+        // content hash binds sidecar to exactly this cache file.
+        let mut sidecar_units: Vec<(u64, u64, u64, u64, u64, u64, [u64; 6])> = Vec::new();
+        if !profile_chunks.is_empty() {
+            let mut all = index.clone();
+            all.sort_by_key(|&(_, off)| off);
+            let mut hot_by_entry = std::collections::HashMap::new();
+            for (chunk_entries, exit_off) in &profile_chunks {
+                let mut sorted = chunk_entries.clone();
+                sorted.sort_by_key(|&(_, off)| off);
+                for i in 0..sorted.len() {
+                    let (pc, off) = sorted[i];
+                    let hot = if i + 1 < sorted.len() { sorted[i + 1].1 } else { *exit_off };
+                    hot_by_entry.insert((pc, off), hot);
+                }
+            }
+            for i in 0..all.len() {
+                let (pc, off) = all[i];
+                let host_end = if i + 1 < all.len() { all[i + 1].1 } else { code.len() as u64 };
+                let hot_end = hot_by_entry
+                    .get(&(pc, off))
+                    .copied()
+                    .unwrap_or(host_end)
+                    .clamp(off, host_end);
+                if host_end > off {
+                    let (roles, host_insn) =
+                        crate::jit::roles::classify_hot(&code[off as usize..hot_end as usize]);
+                    let guest_insn = count_guest_insns(pc, &read);
+                    sidecar_units.push((
+                        pc,
+                        off,
+                        host_end - off,
+                        hot_end - off,
+                        host_insn,
+                        guest_insn,
+                        roles,
+                    ));
+                }
+            }
+        }
+        if let Ok(cache_bytes) = std::fs::read(&path) {
+            let hash = fnv64_bytes(&cache_bytes);
+            let sidecar = path.with_extension("hotblocks");
+            let side_tmp = path.with_extension(format!("hotblocks.{}.tmp", std::process::id()));
+            let mut s = String::new();
+            s.push_str("MACLATOR-AOT-HOTBLOCKS 2\n");
+            s.push_str(&format!("cache_fnv64 {hash:016x}\n"));
+            s.push_str(&format!("units {}\n", sidecar_units.len()));
+            for (pc, off, host_len, hot_len, host_insn, guest_insn, roles) in &sidecar_units {
+                s.push_str(&format!(
+                    "unit {pc:x} {off:x} {host_len:x} {hot_len:x} {host_insn} {guest_insn} {} {} {} {} {} {}\n",
+                    roles[0], roles[1], roles[2], roles[3], roles[4], roles[5]
+                ));
+            }
+            let _ = std::fs::write(&side_tmp, s).and_then(|_| std::fs::rename(&side_tmp, &sidecar));
+        }
+    }
     Ok(())
 }
 
 /// `maclator --aot <exe>`: translate the main executable ahead of time
 /// without running it.
+#[cfg(test)]
+mod hotblocks_sidecar_tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_requires_matching_cache_hash_and_valid_units() {
+        let h = fnv64_bytes(b"abc");
+        let text = format!(
+            "MACLATOR-AOT-HOTBLOCKS 2\ncache_fnv64 {h:016x}\nunits 1\nunit 40000000 10 20 18 5 2 1 1 1 1 1 0\n"
+        );
+        let units = parse_aot_sidecar(&text, h, 0x1000, 0x100, 0x4000_0000, 0x5000_0000, 1)
+            .expect("valid sidecar");
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].pc, 0x4000_0000);
+        assert_eq!(units[0].host_start, 0x1010);
+        assert_eq!(units[0].host_end, 0x1030);
+        assert_eq!(units[0].hot_end, Some(0x1028));
+        assert_eq!(units[0].host_insn, Some(5));
+        assert_eq!(units[0].guest_insn, Some(2));
+        assert_eq!(units[0].roles, Some([1, 1, 1, 1, 1, 0]));
+        assert!(parse_aot_sidecar(&text, h.wrapping_add(1), 0x1000, 0x100, 0x4000_0000, 0x5000_0000, 1).is_none());
+        assert!(parse_aot_sidecar(&text, h, 0x1000, 0x100, 0x4000_0000, 0x5000_0000, 2).is_none());
+        let bad_roles = text.replace("1 1 1 1 1 0", "1 1 1 1 0 0");
+        assert!(parse_aot_sidecar(&bad_roles, h, 0x1000, 0x100, 0x4000_0000, 0x5000_0000, 1).is_none());
+    }
+}
+
 pub fn build_standalone(path: &str) -> std::io::Result<usize> {
     let m = crate::macho::MachO::open_arm64(path, false)?;
     let (lo, hi) = m.vm_range();
