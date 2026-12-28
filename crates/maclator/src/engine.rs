@@ -34,7 +34,13 @@ thread_local! {
 
 /// SIGUSR2: print this thread's guest registers without taking any locks
 /// (usable in forked children where other threads' locks may be stuck).
-extern "C" fn dump_current(_: i32) {
+extern "C" fn dump_current(_sig: i32) {
+    // A process-directed SIGUSR2 may land on any thread.  The snapshot request
+    // is an atomic flag handled by the monitor thread, so it must be raised
+    // from whatever thread received the signal -- returning early on a
+    // non-guest thread (p == 0) silently dropped the request for workloads
+    // with host-side threads (alacritty).  Only the register dump needs a Cpu.
+    crate::jit::hotblocks::request_snapshot();
     let p = CURRENT_CPU.with(|c| c.get());
     if p == 0 {
         return;
@@ -76,7 +82,6 @@ extern "C" fn dump_current(_: i32) {
         );
         libc::write(2, buf.as_ptr() as *const libc::c_void, (n.max(0) as usize).min(buf.len() - 1));
     }
-    crate::jit::request_jit_map();
 }
 
 pub fn run_thread(cpu: &mut Cpu) {

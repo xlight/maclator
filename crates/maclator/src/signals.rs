@@ -108,6 +108,15 @@ extern "C" fn receive(sig: i32, info: *mut libc::siginfo_t, _context: *mut libc:
     });
 }
 fn install_host(sig: i32, action: GuestAction) -> Result<(), i32> {
+    // Profiling mode reserves SIGUSR2 for the host hot-block snapshot request
+    // (engine::dump_current -> hotblocks::request_snapshot).  A guest that
+    // installs its own SIGUSR2 handler (alacritty does) must not replace it;
+    // the guest's table is still updated so its sigaction queries stay
+    // self-consistent, but the host disposition is left alone.  Profiling-off
+    // processes never take this branch.
+    if sig == libc::SIGUSR2 && crate::jit::hotblocks::enabled() {
+        return Ok(());
+    }
     // Preserve existing hardware-fault diagnostics and default behavior.
     if hardware_signal(sig) && (action.handler > SIG_IGN || std::env::var_os("MACLATOR_DUMP_ON_FAULT").is_some()) { return Ok(()); }
     unsafe {
