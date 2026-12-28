@@ -13,7 +13,7 @@ set -u
 # homeDirectoryForCurrentUser 之类不看 $HOME 的 API 在测试里会拿到真人路径，这里不用。
 : "${HOME:=/tmp}"
 MACLATOR_BIN=${MACLATOR_BIN:-$HOME/bin/maclator}
-AOT_DIR="$HOME/Library/Caches/Maclator/aot"
+AOT_DIR="${MACLATOR_CACHE:-$HOME/Library/Caches/Maclator/aot}"
 
 kv() { printf '%s=%s\n' "$1" "${2:-unknown}"; }
 
@@ -56,10 +56,11 @@ if [ -n "$newest" ] && [ -f "$newest" ]; then
   kv aot_mtime  "$(stat -f %m "$newest" 2>/dev/null)"
 
   # TRANSLATOR_VERSION 写在这里（aot.rs 的 const），不在可执行文件里：
-  # 前 8 字节是 magic MCLAOT05（v2 头，64 字节），紧随 4 字节是版本号的小端 u32。
-  # v2 的 index_entry_size 在 16..20，不影响这里的版本号读取。
+  # MCLAOT04 (v1 32-byte) and MCLAOT05 (v2 64-byte) both carry the version as
+  # the little-endian u32 immediately after the 8-byte magic.  This tree emits
+  # MCLAOT04 at TRANSLATOR_VERSION 39; newer trees may emit MCLAOT05.
   magic=$(head -c 8 "$newest" 2>/dev/null)
-  if [ "$magic" = "MCLAOT05" ]; then
+  if [ "$magic" = "MCLAOT04" ] || [ "$magic" = "MCLAOT05" ]; then
     translator=$(od -An -tu4 -j8 -N4 "$newest" 2>/dev/null | tr -d ' ')
     [ -n "$translator" ] || translator=unknown
   fi
