@@ -704,3 +704,28 @@ pub fn dump_block(words: &[u32]) {
         eprintln!("{:08x} {:x} {}", instr.ip(), instr.len(), out);
     }
 }
+
+/// `maclator --jit-disasm <hex bytes>`: disassemble already-generated host code
+/// (e.g. the hot bytes exported by MACLATOR_HOTBLOCKS_CODE) with the same
+/// decoder/formatter as the dump path.  Read-only; no translation.
+pub fn disasm_hex(hex: &str) {
+    let bytes: Vec<u8> = (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap_or(0))
+        .collect();
+    use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
+    let mut dec = Decoder::with_ip(64, &bytes, 0x101000000, DecoderOptions::NONE);
+    let mut fmt = NasmFormatter::new();
+    let mut out = String::new();
+    let mut n = 0u64;
+    while dec.can_decode() {
+        let instr = dec.decode();
+        if instr.is_invalid() {
+            break;
+        }
+        out.clear();
+        fmt.format(&instr, &mut out);
+        println!("{:x} {} {}", instr.ip(), instr.len(), out);
+        n += 1;
+    }
+    eprintln!("insns={n}");
+}

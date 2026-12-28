@@ -178,6 +178,10 @@ fn main() {
                 jit::selftest::dump_block(&words);
                 std::process::exit(0);
             }
+            "--jit-disasm" => {
+                jit::selftest::disasm_hex(args.get(1).map(String::as_str).unwrap_or(""));
+                std::process::exit(0);
+            }
             "--selftest-jit" => {
                 let class = args.get(1).cloned().unwrap_or_else(|| "dpreg".into());
                 let n = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(20000);
