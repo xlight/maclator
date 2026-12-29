@@ -441,13 +441,24 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
                 return;
             }
             if let Some(v) = sysctl_override(&name) {
-                write_sysctl_int(cpu, args[2], args[3], v);
+                if args[4] != 0 && args[5] != 0 {
+                    // A write: these names are read-only, except that macOS 26 and 27 have no
+                    // hw.optional.AdvSIMD, so a write to it finds no such name (same rule as
+                    // the MIB path in sysctl_runtime_mib).
+                    let absent = name == "hw.optional.AdvSIMD";
+                    set_err(cpu, if absent { libc::ENOENT } else { libc::EPERM } as u64);
+                } else {
+                    write_sysctl_int(cpu, args[2], args[3], v);
+                }
                 return;
             }
             let r = hostsys::unix(n, &args);
             set_res(cpu, r);
         }
         SYS_SYSCTL => {
+            if sysctl_runtime_mib(cpu, &args) {
+                return;
+            }
             // hw.machine (CTL_HW=6, HW_MACHINE=1) is what uname() reports.
             let mib = unsafe { std::slice::from_raw_parts(args[0] as *const i32, (args[1] as usize).min(8)) };
             if args[1] == 2 && mib == [6, 1] {
