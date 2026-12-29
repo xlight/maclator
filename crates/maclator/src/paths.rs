@@ -131,13 +131,105 @@ pub fn discover_sysroot() -> Option<String> {
     }
     let root = std::path::Path::new(&home).join("maclator-sysroot");
     let mut dirs: Vec<_> = std::fs::read_dir(&root).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| has_cache(p)).collect();
+    // Host-major-aware pick: never auto-select a cache newer than the running
+    // kernel. A guest userland newer than the host hits unimplemented syscalls and
+    // dyld-cache mismatches (observed: SIGSEGV with "nano zone abandoned due to
+    // inability to reserve vm space"). Prefer highest same-or-older major; if every
+    // candidate is newer, take the least-newer one.
+    if let Some(host) = host_macos_major() {
+        let majors: Vec<Option<u32>> = dirs.iter().map(|d| sysroot_macos_major(d)).collect();
+        if let Some(i) = pick_sysroot_dir(&majors, host) {
+            return Some(dirs[i].to_string_lossy().into_owned());
+        }
+    }
+    // Unknown versions: keep previous behaviour (newest build string).
     dirs.sort();
     dirs.pop().map(|p| p.to_string_lossy().into_owned())
 }
 
+/// Guess a sysroot dir macOS major: <dir>/sysroot.json "version" (e.g. 14.6.1 -> 14),
+/// else the Darwin major in the build dir name ("23G93" -> Darwin 23 -> macOS 14).
+fn sysroot_macos_major(dir: &std::path::Path) -> Option<u32> {
+    if let Ok(t) = std::fs::read_to_string(dir.join("sysroot.json")) {
+        if let Some(i) = t.find("version") {
+            let rest = &t[i..];
+            if let Some(c) = rest.find(':') {
+                let after = &rest[c + 1..];
+                if let Some(q) = after.find(0x22u8 as char) {
+                    let v = &after[q + 1..];
+                    if let Some(e) = v.find(0x22u8 as char) {
+                        if let Some(maj) = v[..e].split('.').next().and_then(|x| x.trim().parse::<u32>().ok()) {
+                            return Some(maj);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let name = dir.file_name()?.to_str()?;
+    let digits: String = name.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let darwin: u32 = digits.parse().ok()?;
+    if darwin >= 20 { Some(darwin - 9) } else { Some(darwin) }
+}
+
+/// Index of the sysroot to auto-select for `host`: highest same-or-older major;
+/// if every known candidate is newer, the least-newer one; `None` if no
+/// candidate reports a version (caller keeps the historical behaviour).
+fn pick_sysroot_dir(majors: &[Option<u32>], host: u32) -> Option<usize> {
+    let mut best: Option<(u32, usize)> = None;
+    let mut least: Option<(u32, usize)> = None;
+    for (i, m) in majors.iter().enumerate() {
+        match *m {
+            Some(m) if m <= host => { if best.map_or(true, |(bm, _)| m > bm) { best = Some((m, i)); } }
+            Some(m) => { if least.map_or(true, |(lm, _)| m < lm) { least = Some((m, i)); } }
+            None => {}
+        }
+    }
+    best.or(least).map(|(_, i)| i)
+}
+
+/// Running host macOS major (Darwin release major - 9 for Darwin >= 20).
+fn host_macos_major() -> Option<u32> {
+    let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+    if unsafe { libc::uname(&mut u) } != 0 { return None; }
+    let rel = unsafe { std::ffi::CStr::from_ptr(u.release.as_ptr()) }.to_string_lossy().into_owned();
+    let darwin: u32 = rel.split('.').next()?.parse().ok()?;
+    if darwin >= 20 { Some(darwin - 9) } else { Some(darwin) }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sysroot_pick_prefers_highest_not_newer_than_host() {
+        // macOS 13 host with a 13.6 and a 14.6.1 cache: never the newer one.
+        assert_eq!(pick_sysroot_dir(&[Some(14), Some(13)], 13), Some(1));
+        // highest same-or-older wins among several
+        assert_eq!(pick_sysroot_dir(&[Some(12), Some(13), Some(15)], 13), Some(1));
+        // all newer: least-newer
+        assert_eq!(pick_sysroot_dir(&[Some(15), Some(14)], 13), Some(1));
+        // unknown versions never win over a known one, and alone -> None
+        assert_eq!(pick_sysroot_dir(&[None, Some(13)], 13), Some(1));
+        assert_eq!(pick_sysroot_dir(&[None, None], 13), None);
+    }
+
+    #[test]
+    fn sysroot_major_from_manifest_or_build_name() {
+        let root = std::env::temp_dir().join(format!("maclator-sysroot-major-{}", std::process::id()));
+        let with_manifest = root.join("22G120__Mac14,2");
+        std::fs::create_dir_all(&with_manifest).unwrap();
+        std::fs::write(with_manifest.join("sysroot.json"), r#"{"schema":1,"version":"13.6","build":"22G120"}"#).unwrap();
+        assert_eq!(sysroot_macos_major(&with_manifest), Some(13));
+        let by_name = root.join("23G93__Mac14,2");
+        std::fs::create_dir_all(&by_name).unwrap();
+        assert_eq!(sysroot_macos_major(&by_name), Some(14)); // Darwin 23 -> macOS 14
+        let unknown = root.join("custom");
+        std::fs::create_dir_all(&unknown).unwrap();
+        assert_eq!(sysroot_macos_major(&unknown), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn overlay_routes_only_existing_component_paths() {
@@ -156,3 +248,4 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
