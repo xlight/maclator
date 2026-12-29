@@ -20,6 +20,91 @@ type CallFn = unsafe extern "C" fn(op: u64, input: *const u8, len: u64, outlen: 
 const SHIM_NAME: &str = "libmclmetal.dylib";
 const BRIDGE_NAME: &str = "libmclbridge.dylib";
 
+// GL present bridge (gl-present-bridge change, P0-0.2). The GL shim interposes the
+// runtime-dlsym'd CGL API surface (CFBundleGetFunctionPointerForName) plus NSOpenGLContext,
+// mirroring the Metal shim's transport. Default off; enabled with MACLATOR_GPU_GL=1.
+const GL_SHIM_NAME: &str = "libmclgl.dylib";
+const GL_BRIDGE_NAME: &str = "libmclglbridge.dylib";
+
+/// GL present bridge is explicitly enabled (default off).
+pub fn gpu_gl_enabled() -> bool {
+    static E: OnceLock<bool> = OnceLock::new();
+    *E.get_or_init(|| std::env::var("MACLATOR_GPU_GL").as_deref() == Ok("1"))
+}
+
+fn gl_shim_path() -> Option<String> {
+    find(GL_SHIM_NAME).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Add the GL shim to the guest's DYLD_INSERT_LIBRARIES (after the Metal shim if any).
+pub fn inject_gl(envp: &mut Vec<String>) -> bool {
+    if !gpu_gl_enabled() {
+        return false;
+    }
+    let Some(shim) = gl_shim_path() else {
+        eprintln!("maclator: MACLATOR_GPU_GL=1 but {} not found", GL_SHIM_NAME);
+        return false;
+    };
+    if let Some(e) = envp.iter_mut().find(|e| e.starts_with("DYLD_INSERT_LIBRARIES=")) {
+        if !e.contains(&shim) {
+            e.push(':');
+            e.push_str(&shim);
+        }
+    } else {
+        envp.push(format!("DYLD_INSERT_LIBRARIES={shim}"));
+    }
+    if let Some(dir) = find(GL_BRIDGE_NAME) {
+        if !envp.iter().any(|e| e.starts_with("MACLATOR_GPU_GL_BRIDGE=")) {
+            envp.push(format!("MACLATOR_GPU_GL_BRIDGE={}", dir.to_string_lossy()));
+        }
+    }
+    true
+}
+
+// --- Host-side GL bridge (libmclglbridge.dylib) — P1-1.2b proxy window ---
+
+type GlProxyFn = unsafe extern "C" fn(op: u64, a: u64, b: u64) -> *mut u8;
+
+static GL_BRIDGE: OnceLock<Option<GlProxyFn>> = OnceLock::new();
+
+fn gl_bridge() -> Option<GlProxyFn> {
+    *GL_BRIDGE.get_or_init(|| unsafe {
+        let path = std::env::var("MACLATOR_GPU_GL_BRIDGE").ok().or_else(|| {
+            find(GL_BRIDGE_NAME).map(|p| p.to_string_lossy().into_owned())
+        })?;
+        let c = CString::new(path.clone()).ok()?;
+        let h = libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if h.is_null() {
+            let e = libc::dlerror();
+            let msg = if e.is_null() { String::new() } else { std::ffi::CStr::from_ptr(e).to_string_lossy().into_owned() };
+            eprintln!("maclator: cannot load GL bridge {path}: {msg}");
+            return None;
+        }
+        let f = libc::dlsym(h, b"mclgl_call\0".as_ptr() as *const libc::c_char);
+        if f.is_null() {
+            eprintln!("maclator: GL bridge {path} has no mclgl_call");
+            return None;
+        }
+        Some(std::mem::transmute::<*mut libc::c_void, GlProxyFn>(f))
+    })
+}
+
+/// Show the host proxy window (op 1). Called once when the GL bridge is enabled.
+pub fn gl_proxy_show(w: u32, h: u32) -> bool {
+    match gl_bridge() {
+        Some(f) => { unsafe { f(1, w as u64, h as u64); } true }
+        None => false,
+    }
+}
+
+/// Present the guest IOSurface (by global id) into the proxy window (op 2).
+pub fn gl_proxy_blit(sid: u32) -> bool {
+    match gl_bridge() {
+        Some(f) => { unsafe { f(2, sid as u64, 0); } true }
+        None => false,
+    }
+}
+
 /// Directories searched for the GPU libraries: $MACLATOR_GPU_DIR, next to the executable,
 /// then ~/.maclator/gpu.
 fn search_dirs() -> Vec<std::path::PathBuf> {
@@ -32,6 +117,11 @@ fn search_dirs() -> Vec<std::path::PathBuf> {
             v.push(d.to_path_buf());
             v.push(d.join("gpu"));
         }
+    }
+    // When developing from the source tree the shims live in ./gpu/out.
+    if let Ok(cwd) = std::env::current_dir() {
+        v.push(cwd.join("gpu/out"));
+        v.push(cwd.join("gpu"));
     }
     if let Some(h) = std::env::var_os("HOME") {
         v.push(std::path::Path::new(&h).join(".maclator/gpu"));

@@ -368,6 +368,16 @@ fn main() {
     if gpu_active && !gpu::inject(&mut envp) {
         eprintln!("maclator: GPU bridge: libmclmetal.dylib not found (looked next to maclator, in ./gpu, ~/.maclator/gpu, $MACLATOR_GPU_DIR)");
     }
+    if gpu::gpu_gl_enabled() && !gpu::inject_gl(&mut envp) {
+        eprintln!("maclator: GL bridge: libmclgl.dylib not found (looked next to maclator, in ./gpu, ~/.maclator/gpu, $MACLATOR_GPU_DIR)");
+    }
+    if gpu::gpu_gl_enabled() {
+        // P1-1.2b prototype: show the host proxy window (native AppKit presentation
+        // path). The shim's IOSurface id file (/tmp/mclgl_sid.txt) is polled by an
+        // external observer for now; a future revision will pipe the sid through the
+        // svc hostcall transport directly.
+        gpu::gl_proxy_show(800, 600);
+    }
     // Window-show shim (gui-window-show-chain). Deliberately independent of gpu_active: the
     // fix/diagnosis must work for apps that do not use (or are not auto-detected for) the
     // Metal bridge.
