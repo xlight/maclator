@@ -256,33 +256,6 @@ fn main() {
         }
     }
 
-    // Inject ANGLE-Metal GL flags for auto-detected chromium-family apps so Electron's
-    // GPU init uses the Metal bridge path (default GL path hangs in blocking GPU-init IPC).
-    // Disable with MACLATOR_GPU_ANGLE_FLAGS=0.  [ported from 8f8902d, ANGLE part only]
-    if gpu_enabled == Some(true)
-        && source == "auto"
-        && reason == "chromium-family"
-        && std::env::var("MACLATOR_GPU_ANGLE_FLAGS").as_deref() != Ok("0")
-    {
-        const ANGLE_FLAGS: [&str; 10] = [
-            "--use-angle=metal",
-            "--use-gl=angle",
-            "--enable-gpu",
-            "--ignore-gpu-blocklist",
-            "--disable-gpu-sandbox",
-            "--disable-gpu-watchdog",
-            "--disable-hang-monitor",
-            "--disable-renderer-backgrounding",
-            "--disable-gpu-process-crash-limit",
-            "--disable-features=GpuProcessCrashLimit",
-        ];
-        for f in ANGLE_FLAGS {
-            if !args.iter().any(|a| a == f) {
-                args.push(f.to_string());
-            }
-        }
-    }
-
     // Normalise the environment so it describes exactly one state: children read it through
     // spawn's forwarding instead, but keeping it truthful avoids surprises for other readers.
     match gpu_enabled {
@@ -357,6 +330,33 @@ fn main() {
         });
         if dry_run {
             std::process::exit(0);
+        }
+    }
+
+    // Inject ANGLE-Metal GL flags for auto-detected chromium-family apps so Electron's
+    // GPU init uses the Metal bridge path (default GL path hangs in blocking GPU-init IPC).
+    // Disable with MACLATOR_GPU_ANGLE_FLAGS=0.  [ported from 8f8902d, ANGLE part only]
+    if gpu_enabled == Some(true)
+        && source == "auto"
+        && reason == "chromium-family"
+        && std::env::var("MACLATOR_GPU_ANGLE_FLAGS").as_deref() != Ok("0")
+    {
+        const ANGLE_FLAGS: [&str; 10] = [
+            "--use-angle=metal",
+            "--use-gl=angle",
+            "--enable-gpu",
+            "--ignore-gpu-blocklist",
+            "--disable-gpu-sandbox",
+            "--disable-gpu-watchdog",
+            "--disable-hang-monitor",
+            "--disable-renderer-backgrounding",
+            "--disable-gpu-process-crash-limit",
+            "--disable-features=GpuProcessCrashLimit",
+        ];
+        for f in ANGLE_FLAGS {
+            if !args.iter().any(|a| a == f) {
+                args.push(f.to_string());
+            }
         }
     }
 
