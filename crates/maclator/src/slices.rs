@@ -92,6 +92,14 @@ pub fn arm64_only(path: &str) -> bool {
         && !s.iter().any(|a| a.cpu == CPU_TYPE_X86_64)
 }
 
+
+/// Some(true) if the file is a readable Mach-O containing an arm64/arm64e slice.
+/// Some(false) if readable Mach-O without arm64; None if not readable Mach-O.
+pub fn has_arm64_slice(path: &str) -> Option<bool> {
+    let mut f = File::open(path).ok()?;
+    let slices = read_slices(&mut f).ok()?;
+    Some(slices.iter().any(|s| s.cpu == CPU_TYPE_ARM64))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +159,49 @@ mod tests {
         b[36..40].copy_from_slice(&first);
         let len = b.len() as u64;
         assert!(parse(&mut Cursor::new(&b), len).is_err());
+    }
+}
+
+#[cfg(test)]
+mod arm64_slice_tests {
+    use super::*;
+    use std::io::Write;
+    fn thin(cpu: u32, sub: u32) -> Vec<u8> {
+        let mut b = vec![0u8; 32];
+        b[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        b[4..8].copy_from_slice(&cpu.to_le_bytes());
+        b[8..12].copy_from_slice(&sub.to_le_bytes());
+        b
+    }
+    fn fat(cpus: &[u32]) -> Vec<u8> {
+        let stride = 20usize; let mut b = vec![0u8; 8 + stride*cpus.len() + 32*cpus.len()];
+        b[0..4].copy_from_slice(&0xcafe_babeu32.to_be_bytes());
+        b[4..8].copy_from_slice(&(cpus.len() as u32).to_be_bytes());
+        for (i,&cpu) in cpus.iter().enumerate() {
+            let p = 8+i*stride; let off = 8+stride*cpus.len()+32*i;
+            b[p..p+4].copy_from_slice(&cpu.to_be_bytes());
+            b[p+8..p+12].copy_from_slice(&(off as u32).to_be_bytes());
+            b[p+12..p+16].copy_from_slice(&32u32.to_be_bytes());
+        }
+        b
+    }
+    fn temp(bytes: &[u8]) -> String {
+        let p = std::env::temp_dir().join(format!("mcl-slice-{}-{}", std::process::id(), bytes.len()));
+        let mut f = std::fs::File::create(&p).unwrap(); f.write_all(bytes).unwrap();
+        p.to_str().unwrap().to_string()
+    }
+    #[test]
+    fn arm64_slice_matrix() {
+        let cases = [
+            (thin(CPU_TYPE_X86_64, 3), Some(false), "thin x86"),
+            (thin(CPU_TYPE_ARM64, 0), Some(true), "thin arm64"),
+            (thin(CPU_TYPE_ARM64, 0x8000_0002), Some(true), "thin arm64e"),
+            (fat(&[CPU_TYPE_X86_64]), Some(false), "fat no arm"),
+            (fat(&[CPU_TYPE_X86_64, CPU_TYPE_ARM64]), Some(true), "fat arm"),
+        ];
+        for (bytes, want, name) in cases { let p=temp(&bytes); assert_eq!(has_arm64_slice(&p), want, "{name}"); let _=std::fs::remove_file(p); }
+        let p=temp(b"not a mach-o"); assert_eq!(has_arm64_slice(&p), None); let _=std::fs::remove_file(p);
+        let p=temp(b""); assert_eq!(has_arm64_slice(&p), None); let _=std::fs::remove_file(p);
+        assert_eq!(has_arm64_slice("/nonexistent/mcl-slice"), None);
     }
 }

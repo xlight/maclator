@@ -46,6 +46,8 @@ pub struct MachO {
     pub dylinker: Option<String>,
     /// (dataoff, datasize) of LC_FUNCTION_STARTS
     pub function_starts: Option<(u32, u32)>,
+    /// (symoff, nsyms, stroff, strsize) of LC_SYMTAB
+    pub symtab: Option<(u32, u32, u32, u32)>,
     pub uuid: [u8; 16],
     /// Raw load command bytes (header + commands), for re-parsing.
     pub header_bytes: Vec<u8>,
@@ -129,6 +131,7 @@ impl MachO {
             thread_pc: None,
             dylinker: None,
             function_starts: None,
+            symtab: None,
             uuid: [0; 16],
             header_bytes: all.to_vec(),
         };
@@ -143,6 +146,7 @@ impl MachO {
             let minimum = match cmd {
                 LC_SEGMENT_64 => 72, LC_MAIN => 24, LC_UNIXTHREAD => 16,
                 LC_LOAD_DYLINKER => 12, LC_FUNCTION_STARTS => 16, LC_UUID => 24,
+                LC_SYMTAB => 24,
                 _ => 8,
             };
             if cmdsize < minimum { return Err(invalid("short load command")); }
@@ -181,6 +185,7 @@ impl MachO {
                     m.dylinker = Some(cstr(&all[p + off..p + cmdsize]));
                 }
                 LC_FUNCTION_STARTS => m.function_starts = Some((rd32(all, p + 8), rd32(all, p + 12))),
+                LC_SYMTAB => m.symtab = Some((rd32(all, p + 8), rd32(all, p + 12), rd32(all, p + 16), rd32(all, p + 20))),
                 LC_UUID => m.uuid.copy_from_slice(&all[p + 8..p + 24]),
                 _ => {}
             }
@@ -235,6 +240,71 @@ pub fn decode_function_starts(data: &[u8], text_start: u64) -> Vec<u64> {
         addr = next;
         out.push(addr);
     }
+    out
+}
+
+
+/// Read `LC_SYMTAB` and return per-kernel discontiguous PC ranges.
+/// Local `kernel_*` symbols become kernel buckets; a `fib` helper is merged
+/// into `kernel_fib` so the recursive body is attributed to its kernel.
+/// Each function's end is the next symbol address (or __TEXT end).
+/// Returns empty on any parse error.
+pub fn kernel_functions(path: &str, m: &MachO, slide: u64) -> Vec<(String, Vec<(u64, u64)>)> {
+    let Some((symoff, nsyms, stroff, strsize)) = m.symtab else { return vec![] };
+    if nsyms == 0 || strsize == 0 { return vec![]; }
+    let mut f = match std::fs::File::open(path) { Ok(f) => f, Err(_) => return vec![] };
+    use std::io::{Read, Seek};
+    let nbytes = (nsyms as usize).saturating_mul(16);
+    if nbytes == 0 || nbytes > 64 << 20 || strsize as usize > 64 << 20 { return vec![]; }
+    let mut syms = vec![0u8; nbytes];
+    let mut strs = vec![0u8; strsize as usize];
+    if f.seek(SeekFrom::Start(m.slice_offset + symoff as u64)).is_err()
+        || f.read_exact(&mut syms).is_err()
+        || f.seek(SeekFrom::Start(m.slice_offset + stroff as u64)).is_err()
+        || f.read_exact(&mut strs).is_err() { return vec![]; }
+    // Collect all local section symbols (address, name) to find function boundaries.
+    let mut all: Vec<(u64, String)> = Vec::new();
+    for chunk in syms.chunks_exact(16) {
+        let n_type = chunk[4];
+        if n_type & 0x0e != 0x0e || n_type & 0x01 != 0 { continue; }
+        let n_strx = rd32(chunk, 0) as usize;
+        if n_strx >= strs.len() { continue; }
+        let nb = &strs[n_strx..];
+        let ne = nb.iter().position(|&b| b == 0).unwrap_or(nb.len());
+        let name = String::from_utf8_lossy(&nb[..ne]).into_owned();
+        let bare = name.strip_prefix('_').unwrap_or(&name).to_string();
+        if bare.is_empty() { continue; }
+        all.push((rd64(chunk, 8).wrapping_add(slide), bare));
+    }
+    all.sort_by_key(|&(addr, _)| addr);
+    all.dedup_by_key(|x| x.0);
+    let text_end = m.text_vmaddr().wrapping_add(
+        m.segments.iter().find(|s| s.name == "__TEXT").map(|s| s.vmsize).unwrap_or(0)
+    ).wrapping_add(slide);
+    let next_addr = |addr: u64| -> u64 {
+        all.iter().find(|&&(a, _)| a > addr).map(|&(a, _)| a).unwrap_or(text_end)
+    };
+    // Build kernel buckets in a stable order (kernel_fib first).
+    let mut out: Vec<(String, Vec<(u64, u64)>)> = Vec::new();
+    for (idx, &(addr, ref name)) in all.iter().enumerate() {
+        let _ = idx;
+        let kernel_name = if name.starts_with("kernel_") {
+            Some(name.clone())
+        } else if name == "fib" {
+            Some("kernel_fib".to_string())
+        } else {
+            None
+        };
+        let Some(kname) = kernel_name else { continue };
+        let range = (addr, next_addr(addr));
+        if let Some((_, ranges)) = out.iter_mut().find(|(n, _)| *n == kname) {
+            ranges.push(range);
+        } else {
+            out.push((kname, vec![range]));
+        }
+    }
+    // Stable order: sort by first range start.
+    out.sort_by_key(|(_, ranges)| ranges[0].0);
     out
 }
 

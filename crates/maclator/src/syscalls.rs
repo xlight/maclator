@@ -39,6 +39,34 @@ const SYS_MAP_WITH_LINKING_NP: u64 = 550;
 const SYS_EXECVE: u64 = 59;
 const SYS_POSIX_SPAWN: u64 = 244;
 
+/// Path syscalls that should report ENOENT when a host-only x86_64 copy
+/// shadows an arm64 cache image (open/openat intentionally excluded).
+const SHADOW_SYSCALLS: [u64; 10] = [188, 190, 338, 340, 33, 466, 469, 470, 220, 476];
+
+fn shadow_applies(n: u64) -> bool { SHADOW_SYSCALLS.contains(&n) }
+
+pub fn shadow_decision(
+    guest_path: &str,
+    host_path: &str,
+    images: Option<&[String]>,
+    probe: impl Fn(&str) -> Option<bool>,
+) -> bool {
+    if !(guest_path.starts_with("/System/") || guest_path.starts_with("/usr/lib/")) {
+        return false;
+    }
+    let Some(images) = images else { return false; };
+    if !images.iter().any(|p| p == guest_path) { return false; }
+    matches!(probe(host_path), Some(false))
+}
+
+fn should_shadow(guest_path: &str, host_path: &str) -> bool {
+    shadow_decision(guest_path, host_path, crate::cache::image_paths(), crate::slices::has_arm64_slice)
+}
+
+fn shadow_trace_message(guest: &str, host: &str) -> String {
+    format!("[path] shadow {guest} -> {host} (host has no arm64 slice)")
+}
+
 const PROT_EXEC: u64 = 4;
 const MAP_JIT: u64 = 0x800;
 
@@ -270,6 +298,14 @@ fn bsd(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
                 let replacement = crate::paths::redirect(&full).or_else(|| {
                     (at && !orig.starts_with('/') && crate::paths::overlay_root().is_some()).then(|| full.clone())
                 });
+                let host_path = replacement.as_deref().unwrap_or(&full);
+                if shadow_applies(n) && should_shadow(&full, host_path) {
+                    if TRACE.load(Ordering::Relaxed) {
+                        eprintln!("{}", shadow_trace_message(&full, host_path));
+                    }
+                    set_err(cpu, libc::ENOENT as u64);
+                    return;
+                }
                 if let Some(new) = replacement {
                     if let Ok(c) = std::ffi::CString::new(new) {
                         args[i] = c.as_ptr() as u64;
@@ -522,6 +558,45 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
 /// arm64 macOS has 16 KiB pages; the Intel host has 4 KiB. Guest allocators (V8,
 /// PartitionAlloc, libmalloc) rely on mmap returning 16 KiB-aligned, 16 KiB-sized
 /// regions, so over-reserve, align, and trim.
+/// A guest arm64 file mapping can extend past end-of-file: 16 KiB guest
+/// pages round the last segment page up. On a 4 KiB-page host the pages that
+/// lie entirely past EOF fault with SIGBUS on first touch, whereas arm64 gives
+/// zero-filled memory. Map the in-file part and zero-fill the remainder
+/// anonymously.
+fn mmap_fixed_file(args: &[u64; 8]) -> hostsys::SysResult {
+    const MAP_FIXED: u64 = 0x10;
+    const MAP_ANON: u64 = 0x1000;
+    const MAP_PRIVATE: u64 = 0x2;
+    let (addr, len, prot, flags, fd, off) = (args[0], args[1], args[2], args[3], args[4] as i64, args[5] as i64);
+    if flags & MAP_ANON != 0 || fd < 0 || len == 0 || off < 0 {
+        return hostsys::unix(SYS_MMAP, args);
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd as i32, &mut st) } != 0 {
+        return hostsys::unix(SYS_MMAP, args);
+    }
+    let fsz = st.st_size.max(0) as u64;
+    let offu = off as u64;
+    if offu + len <= fsz {
+        return hostsys::unix(SYS_MMAP, args);
+    }
+    if offu >= fsz {
+        let a = [addr, len, prot, MAP_ANON | MAP_PRIVATE | MAP_FIXED, u64::MAX, 0, 0, 0];
+        return hostsys::unix(SYS_MMAP, &a);
+    }
+    let in_file_page = (fsz - offu + 0xfff) & !0xfff;
+    let mut a1 = *args;
+    a1[1] = in_file_page.min(len);
+    let r = hostsys::unix(SYS_MMAP, &a1);
+    if r.carry || a1[1] >= len {
+        return r;
+    }
+    let rem = len - a1[1];
+    let a2 = [addr + a1[1], rem, prot, MAP_ANON | MAP_PRIVATE | MAP_FIXED, u64::MAX, 0, 0, 0];
+    let _ = hostsys::unix(SYS_MMAP, &a2);
+    r
+}
+
 fn mmap_16k(args: &[u64; 8]) -> hostsys::SysResult {
     const PAGE: u64 = 0x4000;
     const MAP_FIXED: u64 = 0x10;
@@ -529,7 +604,7 @@ fn mmap_16k(args: &[u64; 8]) -> hostsys::SysResult {
     const MAP_PRIVATE: u64 = 0x2;
     let (len, flags, fd) = (args[1], args[3], args[4] as i64);
     if len == 0 || flags & MAP_FIXED != 0 {
-        return hostsys::unix(SYS_MMAP, args);
+        return mmap_fixed_file(args);
     }
     let len16 = (len + PAGE - 1) & !(PAGE - 1);
     // Reserve len16 + one page of slack, address space only.
@@ -848,4 +923,52 @@ mod tests {
         assert_eq!(guest_cstr(p, 2000, reader(base, &mem, base + 8192)), None);
         assert_eq!(guest_cstr(p, 2001, reader(base, &mem, base + 8192)).map(|s| s.len()), Some(2000));
     }
+}
+
+#[cfg(test)]
+mod shadow_decision_tests {
+    use super::*;
+    fn imgs() -> Vec<String> { vec!["/System/Library/Frameworks/IO80211.framework/IO80211".into(), "/usr/lib/libobjc.A.dylib".into()] }
+    fn probe_x86(_: &str) -> Option<bool> { Some(false) }
+    fn probe_universal(_: &str) -> Option<bool> { Some(true) }
+    fn probe_nonmacho(_: &str) -> Option<bool> { None }
+    #[test]
+    fn hit_and_x86_only_shadows() {
+        let p = "/System/Library/Frameworks/IO80211.framework/IO80211";
+        assert!(shadow_decision(p, p, Some(&imgs()), probe_x86));
+    }
+    #[test]
+    fn universal_does_not_shadow() {
+        let p = "/System/Library/Frameworks/IO80211.framework/IO80211";
+        assert!(!shadow_decision(p, p, Some(&imgs()), probe_universal));
+    }
+    #[test]
+    fn outside_table_or_prefix_does_not_shadow() {
+        assert!(!shadow_decision("/System/Library/Foo", "/System/Library/Foo", Some(&imgs()), probe_x86));
+        assert!(!shadow_decision("/tmp/Foo", "/tmp/Foo", Some(&imgs()), probe_x86));
+    }
+    #[test]
+    fn non_macho_and_unavailable_do_not_shadow() {
+        let p = "/usr/lib/libobjc.A.dylib";
+        assert!(!shadow_decision(p, p, Some(&imgs()), probe_nonmacho));
+        assert!(!shadow_decision(p, p, None, probe_x86));
+    }
+    #[test]
+    fn sysroot_redirect_uses_host_probe_not_guest_path() {
+        let guest = "/usr/lib/libobjc.A.dylib";
+        let host = "/sysroot/usr/lib/libobjc.A.dylib";
+        assert!(shadow_decision(guest, host, Some(&imgs()), probe_x86));
+    }
+    #[test]
+    fn syscall_array_is_exact() {
+        assert!(shadow_applies(33) && shadow_applies(188) && shadow_applies(470) && shadow_applies(476));
+        assert!(!shadow_applies(5) && !shadow_applies(398) && !shadow_applies(463) && !shadow_applies(464)); // open/openat excluded
+    }
+    #[test]
+    fn shadow_trace_message_contains_paths() {
+        let s = shadow_trace_message("/usr/lib/libobjc.A.dylib", "/sysroot/usr/lib/libobjc.A.dylib");
+        assert!(s.starts_with("[path] shadow /usr/lib/libobjc.A.dylib"));
+        assert!(s.contains("host has no arm64 slice"));
+    }
+
 }
